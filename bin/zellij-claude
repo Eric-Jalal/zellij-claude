@@ -35,7 +35,11 @@ GENS = os.path.join(STATE, "sessions")
 PIDS = os.path.join(STATE, "pids")
 REGISTRY = os.path.join(HOME, ".claude/sessions")
 PROJECTS = os.path.join(HOME, ".claude/projects")
-CACHE = os.path.join(HOME, "Library/Caches/org.Zellij-Contributors.Zellij")
+# zellij's own directories (ProjectDirs "org", "Zellij Contributors", "Zellij")
+if sys.platform == "darwin":
+    CACHE = os.path.join(HOME, "Library/Caches/org.Zellij-Contributors.Zellij")
+else:
+    CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "zellij")
 SHELLS = {"zsh", "bash", "sh", "fish", "-zsh", "-bash"}
 DROP_FLAGS = {"-c", "--continue", "-r", "--resume", "--session-id", "--fork-session",
               "--from-pr", "--teleport", "-p", "--print"}
@@ -240,6 +244,18 @@ def server_of(pid, procs):
 def envs(pids):
     if not pids:
         return {}
+    if os.path.isdir("/proc/self"):  # Linux: no `ps -E`
+        res = {}
+        for pid in pids:
+            try:
+                raw = open("/proc/%d/environ" % pid, "rb").read().decode("utf-8", "replace").split("\0")
+            except OSError:
+                continue
+            env = dict(kv.split("=", 1) for kv in raw if "=" in kv)
+            pane = env.get("ZELLIJ_PANE_ID")
+            res[pid] = {"pane": int(pane) if pane and pane.isdigit() else None,
+                        "name": env.get("ZELLIJ_SESSION_NAME")}
+        return res
     out = subprocess.run(["ps", "-wwE", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
                          capture_output=True, text=True).stdout
     res = {}
@@ -254,6 +270,11 @@ def envs(pids):
 
 
 def proc_cwd(pid):
+    if os.path.isdir("/proc/%d" % pid):
+        try:
+            return os.readlink("/proc/%d/cwd" % pid)
+        except OSError:
+            return None
     out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
                          capture_output=True, text=True).stdout
     for line in out.splitlines():
@@ -301,9 +322,10 @@ def resolve_names(servers, live):
         cand = []
         for n in live:
             try:
-                bt = os.stat(os.path.join(s["sockdir"], n)).st_birthtime
+                st = os.stat(os.path.join(s["sockdir"], n))
             except OSError:
                 continue
+            bt = getattr(st, "st_birthtime", st.st_ctime)
             if abs(bt - s["epoch"]) < 10:
                 cand.append(n)
         if len(cand) == 1:
@@ -741,20 +763,30 @@ _SOCKDIR = None
 
 
 def sock_dir():
+    """Where zellij keeps its sockets: $ZELLIJ_SOCKET_DIR, else $XDG_RUNTIME_DIR/zellij (Linux),
+    else <temp dir>/zellij-<uid>; then the version."""
     global _SOCKDIR
     if _SOCKDIR is None:
-        base = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True,
-                              text=True).stdout.strip() or os.environ.get("TMPDIR") or "/tmp"
-        _SOCKDIR = os.path.join(base, "zellij-%d" % os.getuid(), zellij_version())
+        base = os.environ.get("ZELLIJ_SOCKET_DIR")
+        if not base and sys.platform != "darwin" and os.environ.get("XDG_RUNTIME_DIR"):
+            base = os.path.join(os.environ["XDG_RUNTIME_DIR"], "zellij")
+        if not base:
+            tmp = os.environ.get("TMPDIR")
+            if not tmp and sys.platform == "darwin":
+                tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True,
+                                     text=True).stdout.strip()
+            base = os.path.join(tmp or "/tmp", "zellij-%d" % os.getuid())
+        _SOCKDIR = os.path.join(base, zellij_version())
     return _SOCKDIR
 
 
 def server_id(name):
     """The running server's identity: its socket's birth time (a resurrection makes a new one)."""
     try:
-        return int(os.stat(os.path.join(sock_dir(), name)).st_birthtime)
+        st = os.stat(os.path.join(sock_dir(), name))
     except OSError:
         return None
+    return int(getattr(st, "st_birthtime", st.st_ctime))
 
 
 def info_root():
