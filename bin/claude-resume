@@ -196,7 +196,7 @@ def open_in_zellij(row, session, tab):
     live = running_sessions()
     session = session or old_session or os.environ.get("ZELLIJ_SESSION_NAME")
     if not session or session not in live:
-        default = session or (live[0] if live else "eric")
+        default = session or (live[0] if live else "main")
         session = ask("zellij session (running: %s)" % ", ".join(live), default)
     if session not in live:
         print("starting zellij session %s in the background" % session, file=sys.stderr)
