@@ -1264,7 +1264,7 @@ def revive(name, srv, force=False):
         if targets:
             todo.append((t, targets))
     if not todo:
-        return True, "nothing to revive"
+        return True, "nothing to revive (%d Claude pane(s) known from the previous server)" % len(places)
     if len(clients(name)) != 1:
         return False, "waiting for exactly one attached client"
     busy = busy_panes(name)
@@ -1365,7 +1365,7 @@ def tick(name, state):
         st["revive_at"] = time.time()
         done, note = revive(name, srv)
         st["revive"] = done
-        if note not in ("server not new", "nothing to revive", st["revive_note"]):
+        if note not in ("server not new", st["revive_note"]):
             log("revive %s: %s" % (name, note))
         st["revive_note"] = note
 
