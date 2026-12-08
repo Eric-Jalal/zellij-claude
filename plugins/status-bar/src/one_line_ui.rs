@@ -895,6 +895,8 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
         secondary_info.append(&add_shortcut_with_inline_key(help, "Reopen", reopen_inline, false));
     }
 
+    // zc: when the line is too long, the reopen hint is the first thing to go
+    let mut without_reopen = LinePart::default();
     if secondary_info.len <= max_len {
         secondary_info
     } else {
@@ -930,6 +932,7 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
                 are_floating_panes_visible,
                 Some(0),
             ));
+            without_reopen = LinePart { part: short_line.part.clone(), len: short_line.len };
             short_line.append(&add_shortcut(help, "Reopen", &reopen_key_to_display, false, Some(0)));
         } else {
             let modifier_str = text_as_line_part_with_emphasis(
@@ -991,10 +994,13 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
                 .iter()
                 .map(|k| k.strip_common_modifiers(&common_modifiers))
                 .collect();
+            without_reopen = LinePart { part: short_line.part.clone(), len: short_line.len };
             short_line.append(&add_shortcut_with_inline_key(help, "Reopen", reopen_inline, false));
         }
         if short_line.len <= max_len {
             short_line
+        } else if without_reopen.len > 0 && without_reopen.len <= max_len {
+            without_reopen
         } else {
             let part = serialize_text(
                 &Text::new(format!(
