@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""claude-resume - reopen a Claude Code conversation where it lived in zellij.
+
+  claude-resume              pick with fzf (or a numbered list), then open it
+  claude-resume TEXT         narrow the list to conversations matching TEXT
+  claude-resume -l           list only
+  claude-resume --days N     how far back to look (default 14)
+  claude-resume --all        include conversations that never ran in a zellij pane
+  claude-resume --session S  zellij session to open it in (default: where it lived)
+  claude-resume --tab T      tab to open it in (default: where it lived)
+  claude-resume --here       resume in this terminal instead of in zellij
+
+Each line shows: when it was last active, where it lived (zellij session/tab),
+LIVE if a Claude process holds it right now, and its first prompt. Picking one
+runs `claude --resume <id>` in the conversation's directory, inside that zellij
+session: as a new tab with the old tab name, or as a new pane if the tab still
+exists. A LIVE conversation is not opened twice; its tab is focused instead.
+The session is created in the background if it is not running.
+"""
+import tempfile
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+PROJECTS = os.path.join(HOME, ".claude", "projects")
+STATE = os.path.join(HOME, ".local", "state", "zellij-claude")
+ZC = os.path.join(HOME, ".local", "bin", "zellij-claude")
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def first_prompt(path):
+    """First real user prompt and the cwd recorded in the transcript."""
+    cwd, prompt = None, None
+    try:
+        with open(path, errors="ignore") as f:
+            for i, line in enumerate(f):
+                if i > 400 or (cwd and prompt):
+                    break
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                cwd = cwd or d.get("cwd")
+                if prompt or d.get("type") != "user":
+                    continue
+                c = d.get("message", {}).get("content")
+                if isinstance(c, list):
+                    c = " ".join(x.get("text", "") for x in c
+                                 if isinstance(x, dict) and x.get("type") == "text")
+                if isinstance(c, str):
+                    c = re.sub(r"<[^>]+>", " ", c)
+                    c = " ".join(c.split())
+                    if c and not c.startswith(("[Request interrupted", "Caveat:")):
+                        prompt = c
+    except OSError:
+        pass
+    return prompt or "(no prompt)", cwd
+
+
+def zellij_places():
+    """session id -> 'zellij-session/tab' from the live check and the snapshots."""
+    places, live = {}, set()
+    if os.path.exists(ZC):
+        try:
+            out = subprocess.run([ZC, "check"], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for m in re.finditer(r"^(\S+) / (.+?) / pane \d+: resume ([0-9a-f-]{36})", out, re.M):
+            places[m.group(3)] = "%s/%s" % (m.group(1), m.group(2))
+            live.add(m.group(3))
+    for d, tag in ((os.path.join(STATE, "sessions"), ""), (os.path.join(STATE, "retired"), " (old)")):
+        for path in glob.glob(os.path.join(d, "**", "*.json"), recursive=True):
+            gen = read_json(path) or {}
+            for pane in gen.get("panes", {}).values():
+                sid = pane.get("session_id")
+                if sid and sid not in places:
+                    places[sid] = "%s/pane %s%s" % (gen.get("name", "?"), "?", tag)
+    return places, live
+
+
+def live_sessions():
+    """session ids currently held by a running claude process."""
+    ids = set()
+    for path in glob.glob(os.path.join(HOME, ".claude", "sessions", "*.json")):
+        pid = os.path.basename(path).split(".")[0]
+        if not pid.isdigit():
+            continue
+        try:
+            os.kill(int(pid), 0)
+        except OSError:
+            continue
+        rec = read_json(path) or {}
+        if rec.get("sessionId"):
+            ids.add(rec["sessionId"])
+    return ids
+
+
+def ago(ts):
+    s = int(time.time() - ts)
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return "%d%s" % (s // n, unit)
+    return "now"
+
+
+def collect(days, include_all, needle):
+    places, zlive = zellij_places()
+    live = live_sessions() | zlive
+    cutoff = time.time() - days * 86400
+    rows = []
+    for path in glob.glob(os.path.join(PROJECTS, "*", "*.jsonl")):
+        sid = os.path.basename(path)[:-6]
+        if not UUID.match(sid):
+            continue
+        st = os.stat(path)
+        if st.st_mtime < cutoff or st.st_size < 2000:
+            continue
+        if not include_all and sid not in places:
+            continue
+        prompt, cwd = first_prompt(path)
+        cwd = cwd or os.path.dirname(path)
+        where = places.get(sid) or cwd.replace(HOME, "~")
+        row = {"sid": sid, "mtime": st.st_mtime, "where": where, "cwd": cwd, "prompt": prompt,
+               "live": sid in live, "size": st.st_size, "zellij": sid in places}
+        hay = " ".join([sid, where, cwd, prompt]).lower()
+        if needle and needle.lower() not in hay:
+            continue
+        rows.append(row)
+    rows.sort(key=lambda r: -r["mtime"])
+    return rows
+
+
+def fmt(r, width):
+    flag = "LIVE" if r["live"] else "    "
+    head = "%-4s %-28s %s  " % (ago(r["mtime"]), r["where"][:28], flag)
+    return head + r["prompt"][: max(20, width - len(head) - 12)]
+
+
+def pick(rows):
+    width = shutil.get_terminal_size((120, 40)).columns
+    lines = ["%s\t%s" % (fmt(r, width), r["sid"]) for r in rows]
+    if shutil.which("fzf"):
+        p = subprocess.run(["fzf", "--delimiter=\t", "--with-nth=1", "--no-sort",
+                            "--prompt=resume> ", "--header=age  place                        live  first prompt"],
+                           input="\n".join(lines), capture_output=True, text=True)
+        if p.returncode != 0 or not p.stdout.strip():
+            return None
+        return p.stdout.strip().split("\t")[-1]
+    for i, r in enumerate(rows, 1):
+        print("%3d  %s" % (i, fmt(r, width)))
+    try:
+        n = int(input("number> "))
+        return rows[n - 1]["sid"]
+    except (ValueError, IndexError, EOFError, KeyboardInterrupt):
+        return None
+
+
+def zellij(session, *args):
+    return subprocess.run(["zellij", "-s", session, "action"] + list(args),
+                          capture_output=True, text=True)
+
+
+def running_sessions():
+    p = subprocess.run(["zellij", "list-sessions", "-n"], capture_output=True, text=True)
+    return [l.split()[0] for l in p.stdout.splitlines() if l.strip() and "EXITED" not in l]
+
+
+def ask(prompt, default):
+    try:
+        v = input("%s [%s]: " % (prompt, default)).strip()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        sys.exit(1)
+    return v or default
+
+
+def open_in_zellij(row, session, tab):
+    sid, cwd = row["sid"], row["cwd"]
+    place = row["where"].split("/", 1) if row["zellij"] else [None, None]
+    old_session = place[0]
+    old_tab = place[1] if place[1] and not place[1].startswith("pane ") else None
+    live = running_sessions()
+    session = session or old_session or os.environ.get("ZELLIJ_SESSION_NAME")
+    if not session or session not in live:
+        default = session or (live[0] if live else "eric")
+        session = ask("zellij session (running: %s)" % ", ".join(live), default)
+    if session not in live:
+        print("starting zellij session %s in the background" % session, file=sys.stderr)
+        p = subprocess.run(["zellij", "attach", "--create-background", session],
+                           capture_output=True, text=True)
+        if p.returncode != 0:
+            print(p.stderr.strip(), file=sys.stderr)
+            sys.exit(1)
+        time.sleep(1)
+    tabs = zellij(session, "query-tab-names").stdout.splitlines()
+    tab = tab or old_tab or ask("tab name", os.path.basename(cwd.rstrip("/")) or "claude")
+    if row["live"] and old_session == session and old_tab == tab:
+        zellij(session, "go-to-tab-name", tab)
+        print("%s is already open in %s / %s; focused that tab." % (sid, session, tab),
+              file=sys.stderr)
+        return
+    if tab in tabs:
+        zellij(session, "go-to-tab-name", tab)
+        p = zellij(session, "new-pane", "--cwd", cwd, "--", "claude", "--resume", sid)
+        how = "a new pane in tab"
+    else:
+        fd, path = tempfile.mkstemp(prefix="claude-resume-", suffix=".kdl")
+        with os.fdopen(fd, "w") as f:
+            f.write('layout {\n    cwd "%s"\n    pane command="claude" {\n'
+                    '        args "--resume" "%s"\n    }\n}\n' % (cwd, sid))
+        p = zellij(session, "new-tab", "--name", tab, "--layout", path, "--cwd", cwd)
+        how = "a new tab"
+    if p.returncode != 0:
+        print(p.stderr.strip() or "zellij action failed", file=sys.stderr)
+        sys.exit(1)
+    print("opened %s as %s %s in zellij session %s (%s)" %
+          (sid, how, tab, session, cwd.replace(HOME, "~")), file=sys.stderr)
+
+
+def main():
+    args = sys.argv[1:]
+    days, list_only, include_all, needle = 14, False, False, ""
+    session, tab, here = None, None, False
+    while args:
+        a = args.pop(0)
+        if a in ("-h", "--help"):
+            print(__doc__)
+            return
+        elif a in ("-l", "--list"):
+            list_only = True
+        elif a in ("-a", "--all"):
+            include_all = True
+        elif a == "--days":
+            days = int(args.pop(0))
+        elif a in ("-s", "--session"):
+            session = args.pop(0)
+        elif a in ("-t", "--tab"):
+            tab = args.pop(0)
+        elif a == "--here":
+            here = True
+        else:
+            needle = a
+    rows = collect(days, include_all, needle)
+    if not rows:
+        print("no resumable conversations found%s; try --all or --days N" %
+              (" for %r" % needle if needle else ""), file=sys.stderr)
+        sys.exit(1)
+    if list_only:
+        width = shutil.get_terminal_size((120, 40)).columns
+        for r in rows:
+            print("%s  %s" % (fmt(r, width - 38), r["sid"]))
+        return
+    sid = rows[0]["sid"] if UUID.match(needle) else pick(rows)
+    if not sid:
+        return
+    row = next(r for r in rows if r["sid"] == sid)
+    if not here:
+        open_in_zellij(row, session, tab)
+        return
+    if row["live"]:
+        print("warning: a Claude process already holds this conversation (in %s)." % row["where"],
+              file=sys.stderr)
+        print("Two processes on one conversation can mix up its transcript. Continue? [y/N] ",
+              end="", file=sys.stderr, flush=True)
+        if input().strip().lower() != "y":
+            return
+    cwd = row["cwd"] if os.path.isdir(row["cwd"]) else HOME
+    os.chdir(cwd)
+    print("resuming %s in %s" % (sid, cwd.replace(HOME, "~")), file=sys.stderr)
+    os.execvp("claude", ["claude", "--resume", sid])
+
+
+if __name__ == "__main__":
+    main()

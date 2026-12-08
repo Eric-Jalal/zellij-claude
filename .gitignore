@@ -1,0 +1,3 @@
+plugins/target/
+__pycache__/
+*.pyc

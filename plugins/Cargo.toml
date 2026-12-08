@@ -1,0 +1,7 @@
+[workspace]
+members = ["status-bar", "zc-helper"]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true

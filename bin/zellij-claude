@@ -1,0 +1,1504 @@
+#!/usr/bin/env python3
+"""Keep Claude Code conversations alive across zellij session resurrection.
+
+snapshot      record which Claude conversation runs in which zellij pane
+hook          Claude Code hook entry point (SessionStart, Stop, SessionEnd)
+fix NAME      rewrite a dead session's saved layout so every Claude pane resumes
+fix-all       fix every dead session that has a pending snapshot
+sync          snapshot + fix-all (run by the zellij shell wrapper)
+check         dry run against the live sessions: show what a resurrection would run
+watch         the watcher: remembers every closed pane and tab, revives a session that came
+              back without the fix (one per machine; started by ensure-watch)
+ensure-watch  start the watcher unless it runs
+reopen WHAT   reopen the last closed pane|tab|last [--session NAME | --server-pid PID]
+closed [NAME] list what can be reopened
+revive NAME   put a live session's held Claude panes back on their conversations now
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+# run from a zellij plugin or a hook the PATH can be bare
+os.environ["PATH"] = os.pathsep.join(
+    [os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin", os.path.join(HOME, ".local/bin")])
+STATE = os.path.join(HOME, ".local/state/zellij-claude")
+GENS = os.path.join(STATE, "sessions")
+PIDS = os.path.join(STATE, "pids")
+REGISTRY = os.path.join(HOME, ".claude/sessions")
+PROJECTS = os.path.join(HOME, ".claude/projects")
+CACHE = os.path.join(HOME, "Library/Caches/org.Zellij-Contributors.Zellij")
+SHELLS = {"zsh", "bash", "sh", "fish", "-zsh", "-bash"}
+DROP_FLAGS = {"-c", "--continue", "-r", "--resume", "--session-id", "--fork-session",
+              "--from-pr", "--teleport", "-p", "--print"}
+STOP_INTERVAL = 20
+
+
+def log(msg):
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, "log"), "a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def norm(s):
+    return " ".join(s.split())
+
+
+# ---------------------------------------------------------------- KDL
+
+class Node:
+    __slots__ = ("name", "entries", "children", "start", "end", "indent", "block")
+
+    def __init__(self, name):
+        self.name = name
+        self.entries = []
+        self.children = []
+        self.start = self.end = 0
+        self.indent = ""
+        self.block = False
+
+    def prop(self, key):
+        for k, raw in self.entries:
+            if k == key:
+                return value(raw)
+        return None
+
+    def set_prop(self, key, val):
+        raw = quote(val)
+        for i, (k, _) in enumerate(self.entries):
+            if k == key:
+                self.entries[i] = (k, raw)
+                return
+        self.entries.append((key, raw))
+
+    def args(self):
+        return [value(raw) for k, raw in self.entries if k is None]
+
+    def child(self, name):
+        for c in self.children:
+            if c.name == name:
+                return c
+        return None
+
+    def kids(self, name="pane"):
+        return [c for c in self.children if c.name == name]
+
+
+def quote(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+def value(raw):
+    if raw.startswith('"'):
+        return json.loads(raw)
+    if raw in ("true", "false"):
+        return raw == "true"
+    try:
+        return int(raw)
+    except ValueError:
+        try:
+            return float(raw)
+        except ValueError:
+            return raw
+
+
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\n]*|[{};=\n]|[^\s{};="]+')
+
+
+def parse(text):
+    root = Node("<root>")
+    root.block = True
+    stack = [root]
+    node = None
+    pending_key = None
+    line_start = 0
+    for m in TOKEN.finditer(text):
+        tok = m.group()
+        if tok.startswith("//"):
+            continue
+        if tok in ("\n", ";"):
+            if node is not None and not node.block:
+                node.end = m.start()
+                node = None
+            if tok == "\n":
+                line_start = m.end()
+            continue
+        if tok == "{":
+            node.block = True
+            stack.append(node)
+            node = None
+            continue
+        if tok == "}":
+            if node is not None:
+                node.end = m.start()
+                node = None
+            closed = stack.pop()
+            closed.end = m.end()
+            continue
+        if tok == "=":
+            pending_key = node.entries.pop()[1]
+            continue
+        if node is None:
+            node = Node(tok)
+            node.start = m.start()
+            node.indent = text[line_start:m.start()]
+            stack[-1].children.append(node)
+        elif pending_key is not None:
+            node.entries.append((pending_key, tok))
+            pending_key = None
+        else:
+            node.entries.append((None, tok))
+    if node is not None and not node.block:
+        node.end = len(text)
+    return root
+
+
+def render(node, indent):
+    head = node.name + "".join(" " + raw if k is None else " %s=%s" % (k, raw)
+                               for k, raw in node.entries)
+    if not node.children:
+        return head + (" {\n" + indent + "}" if node.block else "")
+    inner = indent + "    "
+    body = "".join(inner + render(c, inner) + "\n" for c in node.children)
+    return head + " {\n" + body + indent + "}"
+
+
+# ---------------------------------------------------------------- processes
+
+C_ENV = dict(os.environ, LC_ALL="C")
+
+
+def epoch(lstart):
+    return int(time.mktime(time.strptime(norm(lstart), "%a %b %d %H:%M:%S %Y")))
+
+
+def ps_table():
+    out = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,lstart=,args="],
+                         capture_output=True, text=True, env=C_ENV).stdout
+    procs = {}
+    for line in out.splitlines():
+        f = line.split(None, 7)
+        if len(f) < 7:
+            continue
+        procs[int(f[0])] = {"ppid": int(f[1]), "lstart": " ".join(f[2:7]),
+                            "args": f[7] if len(f) > 7 else ""}
+    return procs
+
+
+def argv0(args):
+    return os.path.basename(args.split(" ", 1)[0]) if args else ""
+
+
+SUBCOMMANDS = {"mcp", "config", "update", "doctor", "install", "setup-token", "plugin",
+               "migrate-installer", "ultrareview", "agents", "rc", "remote-control"}
+
+
+def is_claude(p):
+    a = p["args"].split()
+    if not a or os.path.basename(a[0]) != "claude":
+        return False
+    if {"--chrome-native-host", "-p", "--print"} & set(a[1:]):
+        return False
+    return len(a) == 1 or a[1] not in SUBCOMMANDS
+
+
+def server_of(pid, procs):
+    seen = 0
+    while pid in procs and seen < 64:
+        a = procs[pid]["args"].split()
+        if len(a) >= 3 and os.path.basename(a[0]) == "zellij" and a[1] == "--server":
+            return pid
+        pid = procs[pid]["ppid"]
+        seen += 1
+    return None
+
+
+def envs(pids):
+    if not pids:
+        return {}
+    out = subprocess.run(["ps", "-wwE", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
+                         capture_output=True, text=True).stdout
+    res = {}
+    for line in out.splitlines():
+        f = line.split(None, 1)
+        if len(f) < 2:
+            continue
+        pane = re.findall(r"\bZELLIJ_PANE_ID=(\d+)", f[1])
+        name = re.findall(r"\bZELLIJ_SESSION_NAME=(\S+)", f[1])
+        res[int(f[0])] = {"pane": int(pane[-1]) if pane else None, "name": name[-1] if name else None}
+    return res
+
+
+def proc_cwd(pid):
+    out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith("n"):
+            return line[1:]
+    return None
+
+
+def zellij_sessions():
+    out = subprocess.run(["zellij", "list-sessions", "-n"], capture_output=True, text=True).stdout
+    live, dead = set(), set()
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        name = line.split()[0]
+        (dead if "EXITED" in line else live).add(name)
+    return live, dead
+
+
+_VERSION = None
+
+
+def zellij_version():
+    global _VERSION
+    if _VERSION is None:
+        out = subprocess.run(["zellij", "--version"], capture_output=True, text=True).stdout.split()
+        _VERSION = out[-1] if out else ""
+    return _VERSION
+
+
+def session_dir(name):
+    return os.path.join(CACHE, zellij_version(), "session_info", name)
+
+
+# ---------------------------------------------------------------- snapshot
+
+def resolve_names(servers, live):
+    """Map each running server to its current session name.
+
+    A renamed session keeps its server (whose argv still names the old socket) but its
+    socket file is renamed, so match servers to sockets by the socket's creation time.
+    """
+    names, taken = {}, set()
+    for pid, s in servers.items():
+        cand = []
+        for n in live:
+            try:
+                bt = os.stat(os.path.join(s["sockdir"], n)).st_birthtime
+            except OSError:
+                continue
+            if abs(bt - s["epoch"]) < 10:
+                cand.append(n)
+        if len(cand) == 1:
+            names[pid] = cand[0]
+            taken.add(cand[0])
+    bound = [s["bound"] for s in servers.values()]
+    for pid, s in servers.items():
+        if pid not in names and s["bound"] in live and s["bound"] not in taken \
+                and bound.count(s["bound"]) == 1:
+            names[pid] = s["bound"]
+    return names
+
+
+def session_for(pid, p):
+    rec = read_json(os.path.join(PIDS, "%d.json" % pid))
+    if rec and norm(rec.get("lstart", "")) == norm(p["lstart"]):
+        if rec.get("ended"):
+            return None, None
+        return rec.get("session_id"), rec.get("cwd")
+    reg = read_json(os.path.join(REGISTRY, "%d.json" % pid))
+    if reg and reg.get("sessionId"):
+        return reg["sessionId"], reg.get("cwd")
+    m = re.search(r"(?:--resume|-r)[ =]([0-9a-f-]{36})", p["args"])
+    if m:
+        return m.group(1), None
+    return None, None
+
+
+def snapshot(exclude=()):
+    procs = ps_table()
+    servers = {}
+    for pid, p in procs.items():
+        a = p["args"].split()
+        if len(a) >= 3 and os.path.basename(a[0]) == "zellij" and a[1] == "--server":
+            servers[pid] = {"bound": os.path.basename(a[2]), "sockdir": os.path.dirname(a[2]),
+                            "lstart": p["lstart"], "epoch": epoch(p["lstart"])}
+    if not servers:
+        return
+    live, _ = zellij_sessions()
+    names = resolve_names(servers, live)
+    claudes = [pid for pid, p in procs.items() if is_claude(p) and pid not in exclude]
+    env = envs(claudes)
+    panes = {pid: {} for pid in servers}
+    for pid in claudes:
+        srv = server_of(pid, procs)
+        e = env.get(pid) or {}
+        if srv is None or e.get("pane") is None:
+            continue
+        sid, cwd = session_for(pid, procs[pid])
+        if not sid:
+            continue
+        panes[srv][str(e["pane"])] = {"session_id": sid, "cwd": cwd or proc_cwd(pid),
+                                      "pid": pid, "args": procs[pid]["args"]}
+    now = time.time()
+    for srv, entries in panes.items():
+        name = names.get(srv)
+        if not name:
+            continue
+        gen = "%d-%d" % (srv, servers[srv]["epoch"])
+        d = os.path.join(GENS, name)
+        write_json(os.path.join(d, gen + ".json"),
+                   {"server_pid": srv, "server_start": servers[srv]["lstart"], "name": name,
+                    "at": now, "panes": entries})
+        for old in glob.glob(os.path.join(d, "*.json")):
+            if os.path.basename(old) != gen + ".json":
+                retire(old)
+    for f in glob.glob(os.path.join(PIDS, "*.json")):
+        pid = int(os.path.basename(f).split(".")[0])
+        if pid not in procs or not is_claude(procs[pid]):
+            os.remove(f)
+    with open(os.path.join(STATE, "last-snapshot"), "w") as f:
+        f.write(str(now))
+
+
+def retire(path):
+    d = os.path.join(STATE, "retired")
+    os.makedirs(d, exist_ok=True)
+    name = os.path.basename(os.path.dirname(path))
+    os.replace(path, os.path.join(d, "%s-%s" % (name, os.path.basename(path))))
+    for f in sorted(glob.glob(os.path.join(d, "*")))[:-50]:
+        os.remove(f)
+
+
+# ---------------------------------------------------------------- matching
+
+class Mismatch(Exception):
+    pass
+
+
+def leaves(node):
+    ks = node.kids()
+    return [node] if not ks else [l for k in ks for l in leaves(k)]
+
+
+def assign(node, rects, out):
+    ks = node.kids()
+    if not ks:
+        if len(rects) != 1:
+            raise Mismatch("%d panes for one slot" % len(rects))
+        out[id(node)] = (node, rects[0])
+        return
+    vertical = node.prop("split_direction") == "vertical"
+    pos, size = ("pane_x", "pane_columns") if vertical else ("pane_y", "pane_rows")
+    other = "pane_y" if vertical else "pane_x"
+    rs = sorted(rects, key=lambda r: (r[pos], r[other]))
+    i, prev_end = 0, None
+    for k in ks:
+        n = len(leaves(k))
+        grp = rs[i:i + n]
+        i += n
+        if len(grp) != n:
+            raise Mismatch("not enough panes")
+        lo = min(r[pos] for r in grp)
+        if prev_end is not None and lo < prev_end:
+            raise Mismatch("overlapping split")
+        prev_end = max(r[pos] + r[size] for r in grp)
+        assign(k, grp, out)
+    if i != len(rs):
+        raise Mismatch("too many panes")
+
+
+def resume_id(leaf):
+    a = [str(x) for x in leaf.child("args").args()] if leaf.child("args") else []
+    for i, x in enumerate(a[:-1]):
+        if x in ("--resume", "-r") and re.fullmatch(r"[0-9a-f-]{36}", a[i + 1]):
+            return a[i + 1]
+    return None
+
+
+def pair_by_identity(tab, mpanes, entries):
+    """Fallback when geometry is unusable (e.g. a fullscreen tab): pair Claude panes by
+    the session id in their saved command, then by being the only one left."""
+    claude_leaves = [l for l in leaves(tab) if not l.child("plugin")
+                     and os.path.basename(l.prop("command") or "") == "claude"]
+    cands = [p for p in mpanes if not p.get("is_plugin") and str(p.get("id")) in entries]
+    pairs = []
+    for leaf in list(claude_leaves):
+        rid = resume_id(leaf)
+        hit = [p for p in cands if rid and rid in (entries[str(p["id"])]["session_id"],
+                                                    *entries[str(p["id"])]["args"].split())]
+        if len(hit) == 1:
+            pairs.append((leaf, hit[0]))
+            claude_leaves.remove(leaf)
+            cands.remove(hit[0])
+    if len(claude_leaves) == 1 and len(cands) == 1:
+        pairs.append((claude_leaves[0], cands[0]))
+    return pairs
+
+
+def match(layout, meta, entries=None):
+    """Return [(tab_name, layout_leaf, metadata_pane)] for every terminal pane."""
+    tabs = [t for t in layout.child("layout").children if t.name == "tab"] if layout.child("layout") else []
+    mpanes = []
+    for p in (meta.child("panes").kids() if meta.child("panes") else []):
+        mpanes.append({c.name: (c.args()[0] if c.args() else None) for c in p.children})
+    mtabs, tab_full = {}, {}
+    for t in (meta.child("tabs").kids("tab") if meta.child("tabs") else []):
+        d = {c.name: (c.args()[0] if c.args() else None) for c in t.children}
+        mtabs[d.get("position")] = d.get("name")
+        tab_full[d.get("position")] = d.get("is_fullscreen_active")
+    result, problems = [], []
+    for idx, tab in enumerate(tabs):
+        tname = tab.prop("name")
+        if mtabs.get(idx) != tname:
+            problems.append("tab %d name differs (%r vs %r)" % (idx, tname, mtabs.get(idx)))
+            continue
+        here = [p for p in mpanes if p.get("tab_position") == idx and not p.get("is_suppressed")]
+        tiled = [p for p in here if not p.get("is_floating")]
+        floating = [p for p in here if p.get("is_floating")]
+        out = {}
+        try:
+            body = Node("tab")
+            body.entries = tab.entries
+            body.children = tab.kids()
+            assign(body, tiled, out)
+        except Mismatch as e:
+            pairs = pair_by_identity(tab, here, entries or {})
+            problems.append("tab %r: geometry %s (fullscreen=%s), paired %d Claude pane(s) by session id"
+                            % (tname, e, tab_full.get(idx), len(pairs)))
+            result += [(tname, leaf, mp) for leaf, mp in pairs]
+            continue
+        fl = tab.child("floating_panes")
+        if fl:
+            for fp in fl.kids():
+                x = fp.child("x").args()[0] if fp.child("x") else None
+                y = fp.child("y").args()[0] if fp.child("y") else None
+                cand = [p for p in floating if p.get("pane_x") == x and p.get("pane_y") == y]
+                if len(cand) == 1:
+                    out[id(fp)] = (fp, cand[0])
+                else:
+                    problems.append("tab %r: floating pane at %s,%s unmatched" % (tname, x, y))
+        for leaf, mp in out.values():
+            if not mp.get("is_plugin") and not leaf.child("plugin"):
+                result.append((tname, leaf, mp))
+    return result, problems
+
+
+# ---------------------------------------------------------------- rewriting
+
+_SPEC = None
+
+
+def flag_spec():
+    global _SPEC
+    if _SPEC is None:
+        _SPEC = {}
+        out = subprocess.run(["claude", "--help"], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            m = re.match(r"\s+(-\w, )?(--[\w-]+)(?:, (--[\w-]+))?( <[^>]+>| \[[^\]]+\])?", line)
+            if not m:
+                continue
+            v = m.group(4) or ""
+            kind = "var" if "..." in v else "req" if v.startswith(" <") else "opt" if v else "none"
+            for f in (m.group(1), m.group(2), m.group(3)):
+                if f:
+                    _SPEC[f.strip(", ")] = kind
+    return _SPEC
+
+
+def clean_args(args):
+    spec = flag_spec()
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if not a.startswith("-"):
+            i += 1
+            continue
+        name = a.split("=", 1)[0]
+        kind = spec.get(name, "opt")
+        take = []
+        if "=" not in a:
+            rest = args[i + 1:]
+            if kind == "req":
+                take = rest[:1]
+            elif kind == "opt" and rest and not rest[0].startswith("-"):
+                take = rest[:1]
+            elif kind == "var":
+                for r in rest:
+                    if r.startswith("-"):
+                        break
+                    take.append(r)
+        i += 1 + len(take)
+        if name not in DROP_FLAGS:
+            out += [a] + take
+    return out
+
+
+def transcript_exists(sid):
+    return bool(glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl")))
+
+
+def transcript_cwd(sid):
+    """The directory a conversation started in: `claude --resume` finds it from there."""
+    for path in glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl")):
+        try:
+            with open(path, errors="replace") as f:
+                for i, line in enumerate(f):
+                    if i > 300:
+                        break
+                    m = re.search(r'"cwd":"((?:[^"\\]|\\.)*)"', line)
+                    if m:
+                        cwd = json.loads('"%s"' % m.group(1))
+                        if os.path.isdir(cwd):
+                            return cwd
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def plan(leaf, entry):
+    """Return (command, args, cwd, note) for a pane, or None to leave it alone."""
+    cmd = leaf.prop("command")
+    base = os.path.basename(cmd) if cmd else None
+    old = [str(a) for a in leaf.child("args").args()] if leaf.child("args") else []
+    if base != "claude":
+        if entry is None or (base is not None and base not in SHELLS):
+            return None
+        old = []
+    sid = entry["session_id"] if entry else None
+    if not sid:
+        m = [old[i + 1] for i, a in enumerate(old[:-1]) if a in ("--resume", "-r")
+             and re.fullmatch(r"[0-9a-f-]{36}", old[i + 1])]
+        sid = m[0] if m else None
+    args = clean_args(old)
+    home = None
+    if sid and transcript_exists(sid):
+        args += ["--resume", sid]
+        note = "resume " + sid
+        home = transcript_cwd(sid)
+    elif entry is None and not sid:
+        args += ["--resume"]
+        note = "unknown conversation, opens picker"
+    else:
+        note = "no transcript for %s, starts fresh" % sid
+    cwd = home or (entry or {}).get("cwd") or leaf.prop("cwd")
+    return "claude", args, cwd, note
+
+
+def apply(leaf, command, args, cwd):
+    leaf.set_prop("command", command)
+    if cwd:
+        leaf.set_prop("cwd", cwd)
+    leaf.children = [c for c in leaf.children if c.name not in ("args", "start_suspended")]
+    if args:
+        a = Node("args")
+        a.entries = [(None, quote(x)) for x in args]
+        leaf.children.insert(0, a)
+    leaf.block = bool(leaf.children)
+
+
+def latest_gen(name):
+    gens = glob.glob(os.path.join(GENS, name, "*.json"))
+    if not gens:
+        return None, None
+    path = max(gens, key=os.path.getmtime)
+    return path, read_json(path)
+
+
+def rewrite(name, dry=False, gen=None):
+    d = session_dir(name)
+    lpath, mpath = os.path.join(d, "session-layout.kdl"), os.path.join(d, "session-metadata.kdl")
+    if not (os.path.exists(lpath) and os.path.exists(mpath)):
+        return ["%s: no saved layout" % name]
+    text = open(lpath).read()
+    layout, meta = parse(text), parse(open(mpath).read())
+    entries = (gen or {}).get("panes", {})
+    matched, problems = match(layout, meta, entries)
+    report = ["%s: %s" % (name, p) for p in problems]
+    edits, used = [], set()
+    for tname, leaf, mp in matched:
+        key = str(mp.get("id"))
+        entry = entries.get(key)
+        p = plan(leaf, entry)
+        if p is None:
+            continue
+        used.add(key)
+        command, args, cwd, note = p
+        before = text[leaf.start:leaf.end]
+        apply(leaf, command, args, cwd)
+        after = render(leaf, leaf.indent)
+        report.append("%s / %s / pane %s: %s" % (name, tname, key, note))
+        edits.append((leaf.start, leaf.end, after, before))
+    for key in set(entries) - used:
+        report.append("%s: pane %s (%s) not found in layout" % (name, key, entries[key]["session_id"]))
+    out = text
+    for start, end, after, _ in sorted(edits, reverse=True):
+        out = out[:start] + after + out[end:]
+    out = own_bars(out)
+    if dry or out == text:
+        return report
+    if out.count(STATUS_BAR) > text.count(STATUS_BAR):
+        report.append("%s: status bars switched to the one with the reopen shortcuts" % name)
+    bdir = os.path.join(STATE, "backups")
+    os.makedirs(bdir, exist_ok=True)
+    shutil.copy2(lpath, os.path.join(bdir, "%s-%s.kdl" % (name, time.strftime("%Y%m%d-%H%M%S"))))
+    for f in sorted(glob.glob(os.path.join(bdir, name + "-*.kdl")))[:-10]:
+        os.remove(f)
+    tmp = lpath + ".zc"
+    with open(tmp, "w") as f:
+        f.write(out)
+    os.replace(tmp, lpath)
+    return report
+
+
+def fix(name):
+    path, gen = latest_gen(name)
+    if not gen:
+        log("fix %s: no snapshot of its Claude panes, nothing to do" % name)
+        return []
+    live, dead = zellij_sessions()
+    if name in live:
+        log("fix %s: listed as running, not touched" % name)
+        return ["%s is running, nothing to fix" % name]
+    report = rewrite(name, gen=gen)
+    for f in glob.glob(os.path.join(GENS, name, "*.json")):
+        retire(f)
+    for line in report:
+        log("fix " + line)
+    return report
+
+
+def fix_all():
+    live, dead = zellij_sessions()
+    report = []
+    for name in sorted(dead):
+        if glob.glob(os.path.join(GENS, name, "*.json")):
+            report += fix(name)
+    return report
+
+
+def sync_note():
+    """Logged by the wrapper's sync: which sessions zellij sees, so a skipped fix can be traced."""
+    live, dead = zellij_sessions()
+    pending = [os.path.basename(d) for d in glob.glob(os.path.join(GENS, "*"))
+               if glob.glob(os.path.join(d, "*.json"))]
+    log("sync: live %s, dead %s, snapshots for %s" % (sorted(live), sorted(dead), sorted(pending)))
+
+
+def check():
+    snapshot()
+    live, _ = zellij_sessions()
+    for name in sorted(live):
+        _, gen = latest_gen(name)
+        for line in rewrite(name, dry=True, gen=gen):
+            print(line)
+
+
+# ---------------------------------------------------------------- watcher, reopen, revive
+#
+# zellij writes every session's layout and metadata about once a second. The watcher keeps the
+# last good copy of each; when panes or tabs vanish between two copies they are stacked in
+# closed/<session>.json, ready for `reopen`. It also keeps a copy per server in layouts/, so a
+# session that came back without `fix` (session manager, a skipped sync) can be revived in place.
+
+WATCH_LOCK = os.path.join(STATE, "watch.lock")
+CLOSED = os.path.join(STATE, "closed")
+COPIES = os.path.join(STATE, "layouts")
+TMP = os.path.join(STATE, "tmp")
+STATUS_BAR = os.path.join(HOME, ".config/zellij/plugins/status-bar.wasm")
+KEEP_CLOSED = 30
+WATCH_TICK = 1.0
+WATCH_IDLE_EXIT = 600     # no live session for this long: the watcher ends (ensure-watch restarts it)
+COPY_EVERY = 10
+REVIVE_WINDOW = 900       # only a server younger than this is revived
+
+
+def own_bars(text):
+    """Point the built-in status bar at the one that shows the reopen shortcuts, if it is installed."""
+    if not os.path.exists(STATUS_BAR):
+        return text
+    return text.replace('location="zellij:status-bar"', 'location="file:%s"' % STATUS_BAR)
+
+
+_SOCKDIR = None
+
+
+def sock_dir():
+    global _SOCKDIR
+    if _SOCKDIR is None:
+        base = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True,
+                              text=True).stdout.strip() or os.environ.get("TMPDIR") or "/tmp"
+        _SOCKDIR = os.path.join(base, "zellij-%d" % os.getuid(), zellij_version())
+    return _SOCKDIR
+
+
+def server_id(name):
+    """The running server's identity: its socket's birth time (a resurrection makes a new one)."""
+    try:
+        return int(os.stat(os.path.join(sock_dir(), name)).st_birthtime)
+    except OSError:
+        return None
+
+
+def info_root():
+    return os.path.join(CACHE, zellij_version(), "session_info")
+
+
+def live_names():
+    now, out = time.time(), []
+    for d in glob.glob(os.path.join(info_root(), "*")):
+        name = os.path.basename(d)
+        try:
+            fresh = now - os.path.getmtime(os.path.join(d, "session-metadata.kdl")) < 10
+        except OSError:
+            continue
+        if fresh and server_id(name) is not None:
+            out.append(name)
+    return out
+
+
+def meta_dicts(meta, kind):
+    node = meta.child(kind)
+    return [{c.name: (c.args()[0] if c.args() else None) for c in n.children}
+            for n in (node.kids("tab" if kind == "tabs" else "pane") if node else [])]
+
+
+def tab_leaves(tab):
+    """Every pane slot of a tab in a fixed order: tiled leaves, then floating panes."""
+    tiled = [l for k in tab.kids() for l in leaves(k)]
+    fl = tab.child("floating_panes")
+    return tiled + (fl.kids() if fl else [])
+
+
+def signature(ltext, mtext):
+    """What matters for closes: the layout text and each pane's id and tab (not titles, cursors)."""
+    ids = re.findall(r"\n\s+id (\d+)\n\s+is_plugin (\w+)", mtext)
+    tabs = re.findall(r'\n\s+position (\d+)\n\s+name "((?:[^"\\]|\\.)*)"', mtext)
+    pos = re.findall(r"\n\s+(?:tab_position|is_held|is_floating) (\w+)", mtext)
+    cmds = re.findall(r"\n\s+terminal_command (.*)", mtext)
+    return hash((ltext, tuple(ids), tuple(tabs), tuple(pos), tuple(cmds)))
+
+
+def read_view(name):
+    d = os.path.join(info_root(), name)
+    with open(os.path.join(d, "session-layout.kdl")) as f:
+        ltext = f.read()
+    with open(os.path.join(d, "session-metadata.kdl")) as f:
+        mtext = f.read()
+    return ltext, mtext
+
+
+def view_of(ltext, mtext):
+    """Parse one layout + metadata pair into tabs and terminal panes, or None if they disagree."""
+    try:
+        layout, meta = parse(ltext), parse(mtext)
+    except Exception:
+        return None
+    lay = layout.child("layout")
+    if lay is None:
+        return None
+    tabs = [t for t in lay.children if t.name == "tab"]
+    mtabs = {d.get("position"): d for d in meta_dicts(meta, "tabs")}
+    if len(tabs) != len(mtabs) or any(mtabs.get(i, {}).get("name") != t.prop("name")
+                                      for i, t in enumerate(tabs)):
+        return None
+    try:
+        matched, _ = match(layout, meta)
+    except Exception:
+        matched = []
+    leaf_of = {mp.get("id"): leaf for _, leaf, mp in matched}
+    root_cwd = lay.child("cwd").args()[0] if lay.child("cwd") and lay.child("cwd").args() else HOME
+    panes = meta_panes(meta, [t.prop("name") for t in tabs])
+    for pid, p in panes.items():
+        p["leaf"] = leaf_of.get(pid)
+    tinfo = []
+    for i, t in enumerate(tabs):
+        tinfo.append({"name": t.prop("name"), "index": i, "node": t,
+                      "ids": {pid for pid, v in panes.items() if v["tab"] == i},
+                      "floating_hidden": not mtabs[i].get("are_floating_panes_visible", False)})
+    # zellij dumps the layout only every serialization_interval while the metadata is current:
+    # the pair is consistent when every visible pane has its slot in the layout
+    shown = [p for p in panes.values() if not p["suppressed"]]
+    slots = sum(1 for t in tabs for l in tab_leaves(t) if l.child("plugin") is None)
+    consistent = all(p["leaf"] is not None for p in shown) and slots == len(shown)
+    return {"tabs": tinfo, "panes": panes, "text": ltext, "cwd": root_cwd, "consistent": consistent}
+
+
+def meta_panes(meta, tab_names_):
+    panes = {}
+    for p in meta_dicts(meta, "panes"):
+        i = p.get("tab_position")
+        if p.get("is_plugin") or not isinstance(i, int) or i >= len(tab_names_):
+            continue
+        panes[p.get("id")] = {"tab": i, "tab_name": tab_names_[i], "leaf": None,
+                              "floating": bool(p.get("is_floating")), "held": bool(p.get("is_held")),
+                              "suppressed": bool(p.get("is_suppressed")),
+                              "title": p.get("title") or "", "command": p.get("terminal_command")}
+    return panes
+
+
+def meta_state(mtext):
+    """Tabs and terminal panes from the metadata alone (written every second)."""
+    meta = parse(mtext)
+    tabs = sorted(meta_dicts(meta, "tabs"), key=lambda d: d.get("position") or 0)
+    names = [d.get("name") for d in tabs]
+    return {"tabs": names, "panes": meta_panes(meta, names)}
+
+
+def leaf_pane_ids(view):
+    return {id(p["leaf"]): pid for pid, p in view["panes"].items() if p["leaf"] is not None}
+
+
+def abs_cwd(view, cwd):
+    if cwd and not os.path.isabs(cwd):
+        cwd = os.path.join(view["cwd"], cwd)
+    return cwd or view["cwd"]
+
+
+def launch_for(cmd, args, entry, cwd):
+    """How to start a closed pane again: Claude resumes its conversation, other commands wait
+    for Enter, a shell is a shell."""
+    base = os.path.basename(cmd) if cmd else None
+    if entry or base == "claude":
+        sid = (entry or {}).get("session_id")
+        if not sid:
+            m = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--resume", "-r")]
+            sid = m[0] if m else None
+        a = clean_args(args) if base == "claude" else []
+        command = cmd if base == "claude" else "claude"
+        if sid and transcript_exists(sid):
+            return {"command": command, "args": a + ["--resume", sid], "sid": sid,
+                    "cwd": transcript_cwd(sid) or cwd}
+        return {"command": command, "args": a, "cwd": cwd}
+    if base is None or base in SHELLS:
+        return {"command": None, "args": [], "cwd": cwd}
+    return {"command": cmd, "args": args, "cwd": cwd, "suspended": True}
+
+
+def pane_record(view, pid, entries):
+    p = view["panes"][pid]
+    leaf = p["leaf"]
+    cmd, args, name, cwd = None, [], None, None
+    if leaf is not None:
+        cmd = leaf.prop("command")
+        args = [str(a) for a in leaf.child("args").args()] if leaf.child("args") else []
+        name, cwd = leaf.prop("name"), leaf.prop("cwd")
+    elif p["command"]:
+        try:
+            parts = shlex.split(p["command"])
+        except ValueError:
+            parts = p["command"].split()
+        cmd, args = (parts[0], parts[1:]) if parts else (None, [])
+    rec = {"kind": "pane", "at": time.time(), "tab": p["tab_name"], "tab_index": p["tab"],
+           "floating": p["floating"], "title": p["title"], "name": name}
+    rec.update(launch_for(cmd, args, entries.get(str(pid)), abs_cwd(view, cwd)))
+    return rec
+
+
+def tab_layout(view, tab, entries, targets=None):
+    """A new-tab layout for one tab of `view`: its own panes and sizes, Claude panes resuming.
+    With `targets` ({slot: entry}) only those slots are rewritten (revive)."""
+    node = parse(view["text"][tab["node"].start:tab["node"].end]).children[0]
+    ids = leaf_pane_ids(view)
+    for k, (orig, leaf) in enumerate(zip(tab_leaves(tab["node"]), tab_leaves(node))):
+        plug = leaf.child("plugin")
+        if plug is not None:
+            if plug.prop("location") == "zellij:status-bar" and os.path.exists(STATUS_BAR):
+                plug.set_prop("location", "file:" + STATUS_BAR)
+            continue
+        if targets is not None:
+            if k in targets:
+                p = plan(leaf, targets[k])
+                if p:
+                    apply(leaf, p[0], p[1], p[2])
+            continue
+        pid = ids.get(id(orig))
+        cmd = leaf.prop("command")
+        args = [str(a) for a in leaf.child("args").args()] if leaf.child("args") else []
+        how = launch_for(cmd, args, entries.get(str(pid)) if pid is not None else None,
+                         abs_cwd(view, leaf.prop("cwd")))
+        if how.get("sid") or (how["command"] and os.path.basename(how["command"]) == "claude"):
+            apply(leaf, how["command"], how["args"], how["cwd"])
+        elif how["command"] and not leaf.child("start_suspended"):
+            leaf.children.append(Node("start_suspended"))
+            leaf.children[-1].entries = [(None, "true")]
+            leaf.block = True
+    body = "".join("    " + render(c, "    ") + "\n" for c in node.children)
+    terminals = sum(1 for l in tab_leaves(node) if l.child("plugin") is None)
+    has_floating = bool(node.child("floating_panes") and node.child("floating_panes").kids())
+    return 'layout {\n    cwd %s\n%s}\n' % (quote(view["cwd"]), body), terminals, has_floating
+
+
+def tab_record(view, tab, entries):
+    text, terminals, has_floating = tab_layout(view, tab, entries)
+    return {"kind": "tab", "at": time.time(), "name": tab["name"], "index": tab["index"],
+            "layout": text, "cwd": view["cwd"], "panes": terminals,
+            "hide_floating": has_floating and tab["floating_hidden"]}
+
+
+def closed_path(name):
+    return os.path.join(CLOSED, name + ".json")
+
+
+def push_closed(name, recs):
+    if not recs:
+        return
+    stack = (read_json(closed_path(name)) or []) + recs
+    write_json(closed_path(name), stack[-KEEP_CLOSED:])
+    for r in recs:
+        what = ("tab %r (%d panes)" % (r["name"], r["panes"])) if r["kind"] == "tab" else \
+            ("pane in %r: %s" % (r["tab"], " ".join([r["command"] or "shell"] + r["args"][:3])))
+        log("closed %s: %s" % (name, what))
+
+
+def meta_pane_record(meta, pid, entries, cwd):
+    """A closed pane the layout never showed (opened and closed between two layout dumps)."""
+    p = meta["panes"][pid]
+    try:
+        parts = shlex.split(p["command"]) if p["command"] else []
+    except ValueError:
+        parts = p["command"].split()
+    rec = {"kind": "pane", "at": time.time(), "tab": p["tab_name"], "tab_index": p["tab"],
+           "floating": p["floating"], "title": p["title"], "name": None}
+    rec.update(launch_for(parts[0] if parts else None, parts[1:], entries.get(str(pid)), cwd))
+    return rec
+
+
+def diff(name, old, new, base, entries):
+    """Panes and tabs in metadata `old` but not in `new` were closed; describe them from `base`,
+    the last layout that matched its metadata."""
+    old_ids, new_ids = set(old["panes"]), set(new["panes"])
+    gone = old_ids - new_ids
+    if not gone or (len(gone) > 1 and not old_ids & new_ids):
+        return  # nothing closed, or everything replaced (a new server, not a close)
+    cwd = base["cwd"] if base else HOME
+    recs = []
+    for pos, tname in enumerate(old["tabs"]):
+        ids = {pid for pid, p in old["panes"].items() if p["tab"] == pos}
+        if not ids or not ids <= gone:
+            continue
+        bt = [t for t in (base["tabs"] if base else []) if t["ids"] & ids]
+        if bt:
+            recs.append(tab_record(base, bt[0], entries))
+            gone -= ids
+    for pid in sorted(gone):
+        if base and pid in base["panes"]:
+            recs.append(pane_record(base, pid, entries))
+        else:
+            recs.append(meta_pane_record(old, pid, entries, cwd))
+    push_closed(name, recs)
+
+
+def gen_for(name, srv):
+    """The Claude snapshot taken of server `srv` (live or retired)."""
+    paths = glob.glob(os.path.join(GENS, name, "*.json")) + \
+        glob.glob(os.path.join(STATE, "retired", name + "-*.json"))
+    for path in sorted(paths, key=os.path.getmtime, reverse=True):
+        g = read_json(path)
+        try:
+            if g and srv is not None and abs(epoch(g["server_start"]) - srv) < 15:
+                return g
+        except (KeyError, ValueError):
+            continue
+    return None
+
+
+def save_copy(name, srv, ltext, mtext):
+    d = os.path.join(COPIES, name, str(srv))
+    os.makedirs(d, exist_ok=True)
+    for fname, text in (("session-layout.kdl", ltext), ("session-metadata.kdl", mtext)):
+        tmp = os.path.join(d, fname + ".tmp")
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.replace(tmp, os.path.join(d, fname))
+    for old in sorted(glob.glob(os.path.join(COPIES, name, "*")), key=os.path.getmtime)[:-3]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def previous_copy(name, srv):
+    olds = []
+    for d in glob.glob(os.path.join(COPIES, name, "*")):
+        try:
+            s = int(os.path.basename(d))
+        except ValueError:
+            continue
+        if s < srv - 5:
+            olds.append((s, d))
+    if not olds:
+        return None, None
+    s, d = max(olds)
+    try:
+        with open(os.path.join(d, "session-layout.kdl")) as f1, \
+                open(os.path.join(d, "session-metadata.kdl")) as f2:
+            return s, view_of(f1.read(), f2.read())
+    except OSError:
+        return None, None
+
+
+def zj(name, *args, check=True):
+    p = subprocess.run(["zellij", "-s", name, "action"] + list(args), capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise RuntimeError("zellij action %s: %s" % (" ".join(args), p.stderr.strip()))
+    return p.stdout
+
+
+def tab_names(name):
+    return [l for l in zj(name, "query-tab-names").splitlines() if l.strip()]
+
+
+def active_tab(name):
+    m = re.findall(r'^\s*tab name="((?:[^"\\]|\\.)*)"[^\n{]*\bfocus=true', zj(name, "dump-layout"), re.M)
+    return json.loads('"%s"' % m[0]) if len(m) == 1 else None
+
+
+def wait_active(name, tab, tries=20):
+    for _ in range(tries):
+        if active_tab(name) == tab:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def clients(name):
+    out = zj(name, "list-clients", check=False).splitlines()
+    return [l for l in out[1:] if l.strip()]
+
+
+def open_tab(name, tab, index, layout_text, cwd, hide_floating=False):
+    os.makedirs(TMP, exist_ok=True)
+    for old in glob.glob(os.path.join(TMP, "*.kdl")):
+        if time.time() - os.path.getmtime(old) > 86400:
+            os.remove(old)
+    fd, path = tempfile.mkstemp(dir=TMP, prefix="tab-", suffix=".kdl")
+    with os.fdopen(fd, "w") as f:
+        f.write(layout_text)
+    zj(name, "new-tab", "--name", tab, "--layout", path, "--cwd", cwd or HOME)
+    if not wait_active(name, tab):
+        raise RuntimeError("new tab %r did not show up" % tab)
+    if hide_floating:
+        zj(name, "toggle-floating-panes", check=False)
+    names = tab_names(name)
+    pos = len(names) - 1 - names[::-1].index(tab)
+    target = max(0, min(index if index is not None else pos, len(names) - 1))
+    for _ in range(abs(pos - target)):
+        zj(name, "move-tab", "left" if pos > target else "right", check=False)
+        time.sleep(0.1)
+
+
+def single_pane_layout(rec):
+    pane = "pane cwd=%s" % quote(rec["cwd"])
+    if rec.get("command"):
+        pane = "pane command=%s cwd=%s {\n        args %s\n%s    }" % (
+            quote(rec["command"]), quote(rec["cwd"]), " ".join(quote(a) for a in rec["args"]),
+            "        start_suspended true\n" if rec.get("suspended") else "")
+    return ('layout {\n    pane size=1 borderless=true {\n        plugin location="tab-bar"\n    }\n'
+            '    %s\n    pane size=1 borderless=true {\n        plugin location="status-bar"\n    }\n}\n'
+            % pane)
+
+
+def reopen_pane(name, rec):
+    if rec["tab"] not in tab_names(name):
+        open_tab(name, rec["tab"], rec.get("tab_index"), single_pane_layout(rec), rec["cwd"])
+        return "in a new tab %r" % rec["tab"]
+    zj(name, "go-to-tab-name", rec["tab"])
+    before = focused_panes(name)
+    args = ["new-pane", "--cwd", rec["cwd"]]
+    if rec.get("floating"):
+        args.append("--floating")
+    if rec.get("name"):
+        args += ["--name", rec["name"]]
+    if rec.get("command"):
+        if rec.get("suspended"):
+            args.append("--start-suspended")
+        args += ["--", rec["command"]] + rec["args"]
+    zj(name, *args)
+    if not rec.get("command") and rec["cwd"] and os.path.isdir(rec["cwd"]):
+        shell_to(name, before, rec["cwd"])
+    return "in tab %r" % rec["tab"]
+
+
+def focused_panes(name):
+    """{client: (pane, running command)} from list-clients."""
+    out = {}
+    for line in clients(name):
+        f = line.split(None, 2)
+        if len(f) >= 2:
+            out[f[0]] = (f[1], f[2].strip() if len(f) > 2 else "")
+    return out
+
+
+def shell_to(name, before, cwd):
+    """zellij 0.42 ignores `new-pane --cwd` for a plain shell: cd the new shell there. Only when
+    the single client's focus is on a new terminal pane that runs a shell, so the keys can't
+    land anywhere else."""
+    for _ in range(20):
+        now = focused_panes(name)
+        if len(now) == 1:
+            client, (pane, cmd) = next(iter(now.items()))
+            fresh = pane.startswith("terminal_") and before.get(client, (None,))[0] != pane
+            # zellij shows N/A for a shell sitting at its prompt (a running program shows its name)
+            if fresh and (cmd in ("N/A", "") or os.path.basename(cmd.split()[0]) in SHELLS):
+                zj(name, "write-chars", " cd %s && clear\n" % shlex.quote(cwd), check=False)
+                return
+        time.sleep(0.1)
+    log("reopen %s: new shell not confirmed focused, left in its own directory" % name)
+
+
+def session_of_server(pid):
+    procs = ps_table()
+    servers = {}
+    for spid, p in procs.items():
+        a = p["args"].split()
+        if len(a) >= 3 and os.path.basename(a[0]) == "zellij" and a[1] == "--server":
+            servers[spid] = {"bound": os.path.basename(a[2]), "sockdir": os.path.dirname(a[2]),
+                             "lstart": p["lstart"], "epoch": epoch(p["lstart"])}
+    live, _ = zellij_sessions()
+    return resolve_names(servers, live).get(pid)
+
+
+def reopen(what, name):
+    if not name:
+        log("reopen %s: no session given" % what)
+        return
+    stack = read_json(closed_path(name)) or []
+
+    def fits(r):
+        if what == "tab":
+            return r["kind"] == "tab"
+        if what == "pane":  # closing a tab's only pane closes the tab: that counts as a pane
+            return r["kind"] == "pane" or r.get("panes") == 1
+        return True
+    cands = [r for r in stack if fits(r)]
+    if not cands:
+        log("reopen %s %s: nothing closed to reopen" % (name, what))
+        return
+    rec = cands[-1]
+    stack.remove(rec)
+    write_json(closed_path(name), stack)
+    try:
+        if rec["kind"] == "tab":
+            open_tab(name, rec["name"], rec["index"], rec["layout"], rec["cwd"], rec.get("hide_floating"))
+            where = "tab %r" % rec["name"]
+        else:
+            where = "pane %s" % reopen_pane(name, rec)
+        log("reopen %s %s: %s%s" % (name, what, where, (" resuming " + rec["sid"]) if rec.get("sid") else ""))
+    except Exception as e:
+        write_json(closed_path(name), (read_json(closed_path(name)) or []) + [rec])
+        log("reopen %s %s failed, kept on the stack: %r" % (name, what, e))
+
+
+def busy_panes(name):
+    """Pane ids whose shell runs something (so its tab must not be closed and opened again)."""
+    procs = ps_table()
+    srv = None
+    for pid in procs:
+        a = procs[pid]["args"].split()
+        if len(a) >= 3 and os.path.basename(a[0]) == "zellij" and a[1] == "--server" \
+                and session_of_server(pid) == name:
+            srv = pid
+            break
+    if srv is None:
+        return None
+    kids = [pid for pid, p in procs.items() if p["ppid"] == srv]
+    env = envs(kids)
+    parents = {p["ppid"] for p in procs.values()}
+    return {(env.get(pid) or {}).get("pane") for pid in kids if pid in parents}
+
+
+def revive(name, srv, force=False):
+    """A session back without `fix`: reopen each tab whose held Claude panes had a conversation,
+    with those panes resuming it. Only tabs where nothing runs yet. Returns (done, note)."""
+    if not force and (srv is None or time.time() - srv > REVIVE_WINDOW):
+        return True, "server not new"
+    view = None
+    for _ in range(10):
+        try:
+            view = view_of(*read_view(name))
+        except OSError:
+            view = None
+        if view is not None and view["consistent"]:
+            break
+        time.sleep(0.3)
+    if view is None or not view["consistent"]:
+        return False, "layout not current yet"
+    old_srv, old = previous_copy(name, srv)
+    if old is None:
+        return True, "no copy of the previous server"
+    gen = gen_for(name, old_srv)
+    if not gen:
+        return True, "no Claude snapshot of the previous server"
+    entries, places = gen["panes"], {}
+    ids = leaf_pane_ids(old)
+    for t in old["tabs"]:
+        for k, leaf in enumerate(tab_leaves(t["node"])):
+            pid = ids.get(id(leaf))
+            if pid is not None and str(pid) in entries:
+                places[(t["index"], t["name"], k)] = entries[str(pid)]
+    ids = leaf_pane_ids(view)
+    todo = []
+    for t in view["tabs"]:
+        targets = {}
+        for k, leaf in enumerate(tab_leaves(t["node"])):
+            e = places.get((t["index"], t["name"], k))
+            p = view["panes"].get(ids.get(id(leaf)))
+            if e and p and p["held"] and os.path.basename(leaf.prop("command") or "") == "claude" \
+                    and not resume_id(leaf) and transcript_exists(e["session_id"]):
+                targets[k] = e
+        if targets:
+            todo.append((t, targets))
+    if not todo:
+        return True, "nothing to revive"
+    if len(clients(name)) != 1:
+        return False, "waiting for exactly one attached client"
+    busy = busy_panes(name)
+    if busy is None:
+        return False, "server not found"
+    first = active_tab(name)
+    done = []
+    for t, targets in todo:
+        running = [pid for pid in t["ids"] if not view["panes"][pid]["held"]
+                   and (view["panes"][pid]["command"] or pid in busy)]
+        if running:
+            log("revive %s: tab %r left alone, panes %s already run something" % (name, t["name"], running))
+            continue
+        names = tab_names(name)
+        if names.count(t["name"]) != 1 or names.index(t["name"]) != t["index"]:
+            log("revive %s: tab %r moved or is not unique, left alone" % (name, t["name"]))
+            continue
+        text, _, has_floating = tab_layout(view, t, {}, targets)
+        zj(name, "go-to-tab-name", t["name"])
+        if not wait_active(name, t["name"]):
+            log("revive %s: could not focus tab %r, left alone" % (name, t["name"]))
+            continue
+        zj(name, "close-tab")
+        time.sleep(0.4)
+        open_tab(name, t["name"], t["index"], text, view["cwd"], has_floating and t["floating_hidden"])
+        done.append("%s (%s)" % (t["name"], ", ".join(e["session_id"][:8] for e in targets.values())))
+    if first and first in tab_names(name):
+        zj(name, "go-to-tab-name", first, check=False)
+    log("revive %s: %s" % (name, "; ".join(done) if done else "no tab could be revived safely"))
+    return True, "revived %d tab(s)" % len(done)
+
+
+def watch():
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(WATCH_LOCK, "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+    log("watch: started (pid %d)" % os.getpid())
+    state, idle, errors = {}, time.time(), {}
+    while True:
+        names = live_names()
+        if names:
+            idle = time.time()
+        elif time.time() - idle > WATCH_IDLE_EXIT:
+            log("watch: no live session for %d s, stopping" % WATCH_IDLE_EXIT)
+            return
+        for name in names:
+            try:
+                tick(name, state)
+            except Exception as e:
+                if time.time() - errors.get(name, 0) > 300:
+                    errors[name] = time.time()
+                    log("watch %s: error %r" % (name, e))
+        for name in list(state):
+            if name not in names:
+                del state[name]
+        time.sleep(WATCH_TICK)
+
+
+def tick(name, state):
+    srv = server_id(name)
+    st = state.get(name)
+    if st is None or st["srv"] != srv:
+        st = state[name] = {"srv": srv, "sig": None, "meta": None, "base": None, "copied": 0,
+                            "entries": {}, "revive": False, "revive_at": 0, "revive_note": None}
+    d = os.path.join(info_root(), name)
+    with open(os.path.join(d, "session-metadata.kdl")) as f:
+        mtext = f.read()
+    try:
+        with open(os.path.join(d, "session-layout.kdl")) as f:
+            ltext = f.read()
+    except OSError:
+        ltext = ""  # a new session before its first layout dump
+    sig = signature(ltext, mtext)
+    if sig != st["sig"]:
+        try:
+            meta = meta_state(mtext)
+        except Exception:
+            return  # caught mid-write: next tick
+        if not meta["tabs"]:
+            return
+        g = gen_for(name, srv)
+        if g:
+            st["entries"].update(g.get("panes", {}))
+        if st["meta"] is not None:
+            diff(name, st["meta"], meta, st["base"], st["entries"])
+        st["meta"], st["sig"] = meta, sig
+        view = view_of(ltext, mtext) if ltext else None
+        if view is not None and view["consistent"]:
+            st["base"] = view
+            if time.time() - st["copied"] > COPY_EVERY:
+                save_copy(name, srv, ltext, mtext)
+                st["copied"] = time.time()
+    if not st["revive"] and st["meta"] is not None and srv and time.time() - srv > 4 \
+            and time.time() - st["revive_at"] > 5:
+        st["revive_at"] = time.time()
+        done, note = revive(name, srv)
+        st["revive"] = done
+        if note not in ("server not new", "nothing to revive", st["revive_note"]):
+            log("revive %s: %s" % (name, note))
+        st["revive_note"] = note
+
+
+def ensure_watch():
+    os.makedirs(STATE, exist_ok=True)
+    with open(WATCH_LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError:
+            return  # running
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "watch"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                     close_fds=True)
+
+
+def list_closed(name=None):
+    for path in sorted(glob.glob(os.path.join(CLOSED, (name or "*") + ".json"))):
+        for r in reversed(read_json(path) or []):
+            when = time.strftime("%m-%d %H:%M", time.localtime(r["at"]))
+            what = "tab  %r (%d panes)" % (r["name"], r["panes"]) if r["kind"] == "tab" else \
+                "pane %r: %s" % (r["tab"], " ".join([r["command"] or "shell"] + r["args"]))
+            print("%s  %-10s %s" % (when, os.path.basename(path)[:-5], what))
+
+
+# ---------------------------------------------------------------- hook
+
+def hook():
+    if not os.environ.get("ZELLIJ_PANE_ID"):
+        return
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    event = data.get("hook_event_name")
+    procs = ps_table()
+    pid = os.getppid()
+    while pid in procs and not is_claude(procs[pid]):
+        pid = procs[pid]["ppid"]
+    if pid not in procs:
+        return
+    rec = {"session_id": data.get("session_id"), "cwd": data.get("cwd"),
+           "lstart": procs[pid]["lstart"], "at": time.time()}
+    exclude = ()
+    if event == "SessionEnd":
+        if data.get("reason") not in ("prompt_input_exit", "logout"):
+            return
+        rec["ended"] = True
+        exclude = (pid,)
+    old = read_json(os.path.join(PIDS, "%d.json" % pid)) or {}
+    if old.get("session_id") == rec["session_id"] and old.get("cwd") == rec["cwd"] \
+            and norm(old.get("lstart", "")) == norm(rec["lstart"]) and not rec.get("ended"):
+        rec = None
+    else:
+        write_json(os.path.join(PIDS, "%d.json" % pid), rec)
+    if event == "Stop" and rec is None:
+        try:
+            last = float(open(os.path.join(STATE, "last-snapshot")).read())
+        except (OSError, ValueError):
+            last = 0
+        if time.time() - last < STOP_INTERVAL:
+            return
+    if os.fork():
+        return
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    try:
+        snapshot(exclude)
+        fix_all()
+    except Exception as e:
+        log("hook error: %r" % e)
+    try:
+        ensure_watch()
+    except Exception as e:
+        log("hook ensure-watch error: %r" % e)
+    os._exit(0)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
+    if cmd == "hook":
+        try:
+            hook()
+        except Exception as e:
+            log("hook error: %r" % e)
+        return
+    if cmd == "snapshot":
+        snapshot()
+    elif cmd == "fix":
+        print("\n".join(fix(sys.argv[2])))
+    elif cmd == "fix-all":
+        print("\n".join(fix_all()))
+    elif cmd == "sync":
+        try:
+            snapshot()
+        except Exception as e:
+            log("sync snapshot error: %r" % e)
+        try:
+            sync_note()
+        except Exception as e:
+            log("sync note error: %r" % e)
+        out = fix_all()
+        if out:
+            print("zellij-claude: prepared %d Claude pane(s) for resurrection" %
+                  sum(1 for l in out if "/ pane" in l), file=sys.stderr)
+    elif cmd == "check":
+        check()
+    elif cmd == "watch":
+        watch()
+    elif cmd == "ensure-watch":
+        ensure_watch()
+    elif cmd == "reopen":
+        what = sys.argv[2] if len(sys.argv) > 2 else "last"
+        opts = dict(zip(sys.argv[3::2], sys.argv[4::2]))
+        name = opts.get("--session") or os.environ.get("ZELLIJ_SESSION_NAME")
+        if opts.get("--server-pid"):
+            name = session_of_server(int(opts["--server-pid"])) or name
+        try:
+            reopen(what, name)
+        except Exception as e:
+            log("reopen %s %s error: %r" % (name, what, e))
+    elif cmd == "closed":
+        list_closed(sys.argv[2] if len(sys.argv) > 2 else None)
+    elif cmd == "revive":
+        name = sys.argv[2]
+        print(revive(name, server_id(name), force=True)[1])
+    else:
+        print(__doc__)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
