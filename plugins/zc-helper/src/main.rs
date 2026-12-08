@@ -9,12 +9,20 @@
 use std::collections::BTreeMap;
 use zellij_tile::prelude::*;
 
-/// The zellij-claude script; install.sh bakes its absolute path in at build time (a plugin's
-/// commands run with the zellij server's PATH, which may not reach ~/.local/bin).
-const ZC: &str = match option_env!("ZELLIJ_CLAUDE_BIN") {
+/// How the host runs zellij-claude: through /bin/sh, so the path is resolved on the user's machine
+/// ($ZELLIJ_CLAUDE_BIN, else ~/.local/bin/zellij-claude). A build can bake another default in
+/// with ZELLIJ_CLAUDE_BIN=/path cargo build ...
+const DEFAULT_BIN: &str = match option_env!("ZELLIJ_CLAUDE_BIN") {
     Some(path) => path,
-    None => "zellij-claude",
+    None => "$HOME/.local/bin/zellij-claude",
 };
+
+fn zellij_claude(args: &[&str]) {
+    let script = format!("exec \"${{ZELLIJ_CLAUDE_BIN:-{}}}\" \"$@\"", DEFAULT_BIN);
+    let mut cmd: Vec<&str> = vec!["/bin/sh", "-c", script.as_str(), "zellij-claude"];
+    cmd.extend_from_slice(args);
+    run_command(&cmd, BTreeMap::new());
+}
 
 #[derive(Default)]
 struct State {
@@ -79,12 +87,12 @@ impl State {
         }
         if !self.watch_started {
             self.watch_started = true;
-            run_command(&[ZC, "ensure-watch"], BTreeMap::new());
+            zellij_claude(&["ensure-watch"]);
         }
         for what in self.pending.drain(..) {
-            let mut cmd: Vec<&str> = vec![ZC, "reopen", what.as_str()];
-            cmd.extend(target.iter().map(|s| s.as_str()));
-            run_command(&cmd, BTreeMap::new());
+            let mut args: Vec<&str> = vec!["reopen", what.as_str()];
+            args.extend(target.iter().map(|s| s.as_str()));
+            zellij_claude(&args);
         }
     }
 }
