@@ -1,3 +1,5 @@
+// zc: newer compilers flag upstream's elided lifetimes; not ours to restyle
+#![allow(unknown_lints, mismatched_lifetime_syntaxes)]
 mod first_line;
 mod one_line_ui;
 mod second_line;

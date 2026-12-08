@@ -896,7 +896,7 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
     }
 
     // zc: when the line is too long, the reopen hint is the first thing to go
-    let mut without_reopen = LinePart::default();
+    let without_reopen: LinePart;
     if secondary_info.len <= max_len {
         secondary_info
     } else {
