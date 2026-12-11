@@ -314,7 +314,11 @@ def proc_cwd(pid):
 
 
 def zellij_sessions():
-    out = subprocess.run(["zellij", "list-sessions", "-n"], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["zellij", "list-sessions", "-n"], capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=10).stdout
+    except subprocess.TimeoutExpired:
+        out = ""  # a server that hangs holds the listing up
     live, dead = set(), set()
     for line in out.splitlines():
         if not line.strip():
@@ -1173,8 +1177,16 @@ def previous_copy(name, srv):
         return None, None
 
 
-def zj(name, *args, check=True):
-    p = subprocess.run(["zellij", "-s", name, "action"] + list(args), capture_output=True, text=True)
+def zj(name, *args, check=True, timeout=10):
+    """`zellij -s NAME action ...`. A session that is going down may never answer: the call is
+    given up on after `timeout` seconds instead of holding the watcher."""
+    try:
+        p = subprocess.run(["zellij", "-s", name, "action"] + list(args), capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if check:
+            raise RuntimeError("zellij action %s: no answer in %d s" % (" ".join(args), timeout))
+        return ""
     if check and p.returncode != 0:
         raise RuntimeError("zellij action %s: %s" % (" ".join(args), p.stderr.strip()))
     return p.stdout
@@ -2749,9 +2761,9 @@ def ui_loop(state):
         except OSError:
             stamp = 0
         force, poked = stamp > poked, stamp
-        for name in list(state):
+        for name, st in list(state.items()):
             try:
-                ui_tick(name, state[name], pool, force)
+                ui_tick(name, st, pool, force)
             except Exception as e:
                 if time.time() - errors.get(name, 0) > 300:
                     errors[name] = time.time()

@@ -331,16 +331,48 @@ impl UiState {
     }
 }
 
-/// Asks zellij for a plugin's permissions, each plugin instance in its own turn.
+/// Asks zellij for a plugin's permissions, one plugin instance at a time.
 ///
 /// zellij rewrites its permissions file (truncate, then write) every time a request is answered,
 /// also when the answer came from that very file. A plugin that asks at that instant reads an
-/// empty file and puts a permission question on screen. A session starts its bars and helpers by
-/// the dozen, so each waits a few milliseconds of its own (by plugin id) before it asks.
+/// empty file and puts a permission question on screen; with two bars a tab and a few helpers a
+/// session that starts with 17 tabs showed one in 1 start out of 4.
+///
+/// So the instances queue: whoever creates the lock file in the directory all plugins share
+/// (zellij's temp directory, `/tmp` in here) waits a moment for the answer before it to be
+/// written, asks, and removes the file. The request has to happen inside `load`: only then does
+/// zellij keep the first ModeUpdate and TabUpdate for the plugin. The whole queue takes a few
+/// milliseconds per instance; a lock nobody removes (a crash) is waited out and taken over.
 pub fn request_permission_in_turn(permissions: &[PermissionType]) {
-    let turn = (get_plugin_ids().plugin_id % 64) as u64;
-    std::thread::sleep(std::time::Duration::from_millis(turn * 25));
+    use std::fs::{remove_file, OpenOptions};
+    use std::io::ErrorKind;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+    const LOCK: &str = "/tmp/zc-permission.lock";
+    let started = Instant::now();
+    let mut queued = true;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(LOCK) {
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if started.elapsed() > Duration::from_millis(1500) {
+                    break; // left behind by something that died: take it over
+                }
+                sleep(Duration::from_millis(2));
+            },
+            Err(_) => {
+                queued = false; // no shared directory here: ask right away, as zellij expects
+                break;
+            },
+        }
+    }
+    if queued {
+        sleep(Duration::from_millis(8)); // zellij writes the answer to the one before us
+    }
     request_permission(permissions);
+    if queued {
+        let _ = remove_file(LOCK);
+    }
 }
 
 /// The terminal pane the user is in: the focused floating pane while floating panes show,
