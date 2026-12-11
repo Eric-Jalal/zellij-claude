@@ -60,6 +60,7 @@ os.environ["PATH"] = os.pathsep.join(
 # give a second, separate zellij-claude: the tests run theirs beside the real one
 STATE = os.environ.get("ZELLIJ_CLAUDE_STATE") or os.path.join(HOME, ".local/state/zellij-claude")
 ONLY = [n for n in os.environ.get("ZELLIJ_CLAUDE_ONLY", "").split(",") if n]
+OWNER_FILE = "zellij-claude-owner"
 GENS = os.path.join(STATE, "sessions")
 PIDS = os.path.join(STATE, "pids")
 REGISTRY = os.path.join(HOME, ".claude/sessions")
@@ -835,8 +836,17 @@ def live_names():
             fresh = now - os.path.getmtime(os.path.join(d, "session-metadata.kdl")) < 10
         except OSError:
             continue
-        if fresh and server_id(name) is not None and (not ONLY or name in ONLY):
-            out.append(name)
+        if not fresh or server_id(name) is None or (ONLY and name not in ONLY):
+            continue
+        # a session can belong to another zellij-claude (the tests run theirs): it says so in a
+        # file beside zellij's own session files
+        try:
+            with open(os.path.join(d, OWNER_FILE)) as f:
+                if os.path.realpath(f.read().strip()) != os.path.realpath(STATE):
+                    continue
+        except OSError:
+            pass
+        out.append(name)
     return out
 
 
@@ -2047,6 +2057,52 @@ def note_claude(event, data):
     write_json(path, rec)
 
 
+WRITERS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+IN_DIR = re.compile(r"""(?:^|[;&|(]\s*)cd\s+("[^"]+"|'[^']+'|[^\s;&|)]+)|\bgit\s+-C\s+("[^"]+"|'[^']+'|\S+)""")
+
+
+def worked_in(transcript, cwd, limit=600000, calls=80):
+    """The repository a Claude session worked in last. Many sessions start in a folder that holds
+    several repositories; their own directory says nothing, their tool calls do: the newest file
+    written, else the newest directory a command ran in, else the newest file read."""
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - limit))
+            lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+    except OSError:
+        return None
+    ran_in = read = None
+    for line in reversed(lines):
+        if '"tool_use"' not in line:
+            continue
+        try:
+            content = (json.loads(line).get("message") or {}).get("content") or []
+        except ValueError:
+            continue
+        for block in reversed(content if isinstance(content, list) else []):
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            calls -= 1
+            name, inp = block.get("name"), block.get("input") or {}
+            path = inp.get("file_path") or inp.get("notebook_path")
+            if name in WRITERS and path:
+                top = find_top(os.path.dirname(os.path.join(cwd, path)))
+                if top and not MEMORY_PATH.search(path):
+                    return top
+            elif name == "Read" and path and read is None:
+                read = find_top(os.path.dirname(os.path.join(cwd, path)))
+            elif name == "Bash" and ran_in is None:
+                for m in IN_DIR.finditer(inp.get("command") or ""):
+                    target = os.path.expanduser((m.group(1) or m.group(2)).strip("\"'"))
+                    ran_in = find_top(os.path.join(cwd, target))
+                    if ran_in:
+                        break
+        if calls <= 0:
+            break
+    return ran_in or read
+
+
 def add_note(sid, text):
     """Something a Claude session should know; its next prompt carries it (UserPromptSubmit hook)."""
     path = os.path.join(NOTES, sid + ".json")
@@ -2566,6 +2622,17 @@ def ui_tick(name, st, pool, force=False):
         sid = entry.get("session_id")
         state, since = claude_state(sid, entry.get("pid")) if sid else (None, 0)
         repo = repo_of(cwd)
+        if repo is None and sid:
+            # started above its repositories: where the session worked last (the Stop hook keeps
+            # that current; a session from before the hook is looked at once here)
+            path = os.path.join(CLAUDE_STATE, sid + ".json")
+            rec = read_json(path) or {}
+            if "work" not in rec and sid not in ui.setdefault("looked", set()):
+                ui["looked"].add(sid)
+                rec["work"] = worked_in(transcript_path(sid) or "", cwd)
+                if rec["work"]:
+                    write_json(path, rec)
+            repo = repo_of(rec["work"]) if rec.get("work") else None
         panes[pid] = {"tab": p["tab"], "cwd": cwd, "sid": sid, "state": state, "since": since,
                       "focused": focused, "top": repo[0] if repo else None}
         if repo:
@@ -2822,7 +2889,7 @@ def menu_lines(name, pane, message, picking):
         return ["", "  " + paint("zellij-claude knows nothing about this pane yet.", "dim"),
                 "  " + paint("(is the watcher running? `zellij-claude ensure-watch`)", "dim"), "",
                 "  " + paint("q", "blue", True) + " close"], None, None
-    info = tree_now(rec["cwd"])
+    info = tree_now(rec.get("top") or rec["cwd"])
     sid = rec.get("sid")
     title = info["name"] if info else (os.path.basename(rec["cwd"]) or rec["cwd"])
     out += ["", "  " + paint(title, "", True) + paint("   " + (info["top"] if info else rec["cwd"]).replace(HOME, "~"), "dim"), ""]
@@ -2963,6 +3030,8 @@ def segment(cwd, sid=None):
     status line. Empty when the watcher has no fresh record of the work tree."""
     parts = []
     top = find_top(cwd) if cwd else None
+    if top is None and sid:  # a session started above its repositories: where it worked last
+        top = (read_json(os.path.join(CLAUDE_STATE, sid + ".json")) or {}).get("work")
     tree = saved_tree(top) if top else None
     if tree and time.time() - (tree.get("status_at") or 0) < 120:
         for s in tree_spans(tree, tree.get("auto", "off") != "off"):
@@ -3150,6 +3219,16 @@ def hook():
         fix_all()
     except Exception as e:
         log("hook error: %r" % e)
+    if event == "Stop" and data.get("transcript_path"):
+        try:
+            where = worked_in(data["transcript_path"], data.get("cwd") or HOME)
+            path = os.path.join(CLAUDE_STATE, sid + ".json")
+            rec = read_json(path) or {}
+            if where and where != rec.get("work"):
+                rec["work"] = where
+                write_json(path, rec)
+        except Exception as e:
+            log("hook work tree error: %r" % e)
     if to_sync:
         try:
             sync_memory(to_sync, sid)

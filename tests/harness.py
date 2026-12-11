@@ -50,6 +50,12 @@ class Client:
             self.stream = pyte.ByteStream(self.screen)
         except ImportError:
             pass
+        if self.env.get("ZELLIJ_CLAUDE_STATE"):
+            # the session belongs to the test's own zellij-claude: the real watcher leaves it alone
+            info = os.path.join(load_zc().info_root(), name)
+            os.makedirs(info, exist_ok=True)
+            with open(os.path.join(info, "zellij-claude-owner"), "w") as f:
+                f.write(self.env["ZELLIJ_CLAUDE_STATE"])
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(cwd or os.path.expanduser("~"))
