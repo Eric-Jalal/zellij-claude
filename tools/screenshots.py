@@ -203,7 +203,7 @@ def scene(cols, rows):
         print("wrote", os.path.relpath(path))
 
     wait_for("#128", lambda: c.row(-1))
-    wait_for("3 main", lambda: c.row(-1))
+    wait_for("3 behind main", lambda: c.row(-1))
     c.pump(3)
     return c, shot, wait_for
 

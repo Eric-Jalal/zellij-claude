@@ -47,6 +47,9 @@ struct State {
     icons: zc_ui::Icons,
     panes: PaneManifest,
     ui: zc_ui::UiState,
+    feed: zc_ui::Feed,
+    plugin_id: u32,
+    timer_set: bool,
 }
 
 register_plugin!(State);
@@ -215,7 +218,11 @@ impl ZellijPlugin for State {
             PermissionType::ReadApplicationState,
             PermissionType::ReadCliPipes,
         ]);
+        self.plugin_id = get_plugin_ids().plugin_id;
+        set_timeout(0.5);
+        self.timer_set = true;
         subscribe(&[
+            EventType::Timer,
             EventType::ModeUpdate,
             EventType::TabUpdate,
             EventType::PaneUpdate,
@@ -234,12 +241,30 @@ impl ZellijPlugin for State {
                 }
                 self.mode_info = mode_info;
                 self.base_mode_is_locked = self.mode_info.base_mode == Some(InputMode::Locked);
+                self.feed.session = self.mode_info.session_name.clone();
+            },
+            Event::Timer(_) => {
+                // zc: look at what the watcher left for this session (see zc_ui::Feed)
+                // only the bar on screen keeps a timer; the others wake up with their tab
+                self.timer_set = zc_ui::on_screen(&self.tabs, &self.panes, self.plugin_id);
+                if self.timer_set {
+                    if self.take_feed() {
+                        should_render = true;
+                    }
+                    set_timeout(zc_ui::Feed::EVERY);
+                }
             },
             Event::TabUpdate(tabs) => {
                 if self.tabs != tabs {
                     should_render = true;
                 }
                 self.tabs = tabs;
+                // zc: a tab that comes on screen shows fresh data at once and looks again every second
+                if !self.timer_set && zc_ui::on_screen(&self.tabs, &self.panes, self.plugin_id) {
+                    self.take_feed();
+                    set_timeout(zc_ui::Feed::EVERY);
+                    self.timer_set = true;
+                }
             },
             Event::PaneUpdate(panes) => {
                 // zc: only the focused pane matters here
@@ -280,8 +305,8 @@ impl ZellijPlugin for State {
         should_render
     }
 
-    /// zc: `zellij-claude watch` pipes what it knows about every pane (branch, pull request,
-    /// Claude's memory ...) into the session as JSON, under the name "zc-ui".
+    /// zc: the same data can be piped in by hand (`zellij pipe --name zc-ui -- '<json>'`); the
+    /// watcher itself leaves it in a file (see zc_ui::Feed).
     fn pipe(&mut self, message: PipeMessage) -> bool {
         if message.name != zc_ui::PIPE {
             return false;
@@ -371,6 +396,18 @@ impl ZellijPlugin for State {
 }
 
 impl State {
+    /// zc: takes the session's data when the watcher wrote something new; true when it did
+    fn take_feed(&mut self) -> bool {
+        match self.feed.poll() {
+            Some(ui) if ui != self.ui => {
+                self.icons = ui.icons(self.icons);
+                self.ui = ui;
+                true
+            },
+            _ => false,
+        }
+    }
+
     /// zc: the one-line bar in the zellij-claude look (see zc_line.rs)
     fn render_zc(&self, cols: usize) {
         let theme = zc_ui::Theme::new(&self.mode_info.style.colors);

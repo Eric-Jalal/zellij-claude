@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use zellij_tile::prelude::actions::Action;
 use zellij_tile::prelude::*;
 
-use zc_ui::{clip, fill, Icons, Line, Theme, UiState};
+use zc_ui::{clip, fill, Feed, Icons, Line, Theme, UiState};
 
 /// A painted piece of the bar; a click on it goes to `tab_index` (0-based) when it has one.
 #[derive(Default, Clone)]
@@ -28,6 +28,10 @@ struct State {
     hide_swap_layout_indication: bool,
     icons: Icons,
     ui: UiState,
+    feed: Feed,
+    panes: PaneManifest,
+    plugin_id: u32,
+    timer_set: bool,
 }
 
 register_plugin!(State);
@@ -46,8 +50,13 @@ impl ZellijPlugin for State {
             PermissionType::ChangeApplicationState,
             PermissionType::ReadCliPipes,
         ]);
+        self.plugin_id = get_plugin_ids().plugin_id;
+        set_timeout(0.5);
+        self.timer_set = true;
         subscribe(&[
+            EventType::Timer,
             EventType::TabUpdate,
+            EventType::PaneUpdate,
             EventType::ModeUpdate,
             EventType::Mouse,
         ]);
@@ -61,6 +70,19 @@ impl ZellijPlugin for State {
                     should_render = true;
                 }
                 self.mode_info = mode_info;
+                self.feed.session = self.mode_info.session_name.clone();
+            },
+            Event::PaneUpdate(panes) => self.panes = panes,
+            Event::Timer(_) => {
+                // what the watcher left for this session (see zc_ui::Feed)
+                // only the bar on screen keeps a timer; the others wake up with their tab
+                self.timer_set = zc_ui::on_screen(&self.tabs, &self.panes, self.plugin_id);
+                if self.timer_set {
+                    if self.take_feed() {
+                        should_render = true;
+                    }
+                    set_timeout(Feed::EVERY);
+                }
             },
             Event::TabUpdate(tabs) => {
                 if let Some(active_tab_index) = tabs.iter().position(|t| t.active) {
@@ -70,6 +92,11 @@ impl ZellijPlugin for State {
                     }
                     self.active_tab_idx = active_tab_idx;
                     self.tabs = tabs;
+                    if !self.timer_set && zc_ui::on_screen(&self.tabs, &self.panes, self.plugin_id) {
+                        self.take_feed();
+                        set_timeout(Feed::EVERY);
+                        self.timer_set = true;
+                    }
                 }
             },
             Event::Mouse(me) => match me {
@@ -93,7 +120,8 @@ impl ZellijPlugin for State {
         should_render
     }
 
-    /// `zellij-claude watch` pipes its view of the session in as JSON, under the name "zc-ui".
+    /// The same data can be piped in by hand under the name "zc-ui"; the watcher itself leaves
+    /// it in a file (see zc_ui::Feed).
     fn pipe(&mut self, message: PipeMessage) -> bool {
         if message.name != zc_ui::PIPE {
             return false;
@@ -122,6 +150,20 @@ impl ZellijPlugin for State {
 }
 
 impl State {
+    /// Takes the session's data when the watcher wrote something new; true when the marks changed.
+    fn take_feed(&mut self) -> bool {
+        match self.feed.poll() {
+            Some(ui) => {
+                let icons = ui.icons(self.icons);
+                let changed = ui.tabs != self.ui.tabs || icons != self.icons;
+                self.icons = icons;
+                self.ui = ui;
+                changed
+            },
+            None => false,
+        }
+    }
+
     fn clicked_tab(&self, col: usize) -> Option<usize> {
         let mut start = 0;
         for part in &self.parts {

@@ -146,7 +146,7 @@ try:
     # main moves on
     commit(seed, "b.txt", "from main\n", "main moves")
     sh(seed, "git", "push", "-q", "origin", "HEAD:main")
-    check("status bar: behind main after the next fetch", wait_for(r"↓1 main", bar, 30), bar())
+    check("status bar: behind main after the next fetch", wait_for(r"↓1 behind main", bar, 30), bar())
     tip = sh(repo, "git", "rev-parse", "HEAD")
     c.pump(5)
     check("auto-update off: the branch is left alone", sh(repo, "git", "rev-parse", "HEAD") == tip)
@@ -158,7 +158,7 @@ try:
           sh(repo, "git", "merge-base", "--is-ancestor", "origin/main", "HEAD") == ""
           and sh(repo, "git", "rev-list", "--merges", "--count", "HEAD") == "0")
     check("auto-update on: the old tip is kept", sh(repo, "git", "rev-parse", "refs/zellij-claude/backup/feat/e2e") == tip)
-    check("status bar: no longer behind", "↓1 main" not in bar(), bar())
+    check("status bar: no longer behind", "↓1 behind main" not in bar(), bar())
 
     # a conflict: shown, nothing touched
     commit(repo, "a.txt", "one\nMINE\nthree\n", "my change to a")

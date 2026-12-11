@@ -25,7 +25,7 @@
 | The machine reboots, or the zellij server crashes | Tabs come back; every command pane waits for Enter and **Claude Code starts a brand new conversation** | Every Claude pane runs `claude --resume <its id>` and carries on |
 | You close a pane or a tab by mistake | Gone | **`Ctrl p u`** / **`Ctrl t u`** / **`Alt u`** brings it back, same place, same directory |
 | The status bar | Ribbons of key hints | The mode as a block, then **the pane's folder, branch, changes and pull request**, flat key hints, Claude's memory |
-| Your branch falls behind `main` | You find out at merge time | `↓3 main` in the bar; with auto-update on it is **rebased or merged by itself** when that is safe |
+| Your branch falls behind `main` | You find out at merge time | `↓3 behind main` in the bar; with auto-update on it is **rebased or merged by itself** when that is safe |
 | The branch or its pull request conflicts with `main` | You find out at merge time | A red warning in the status bar **and on the tab**, in every session |
 | Ten Claude sessions in ten tabs | Which one is waiting for you? | A mark on the tab: working, **asking**, **done since you last looked** |
 | A Claude session should not use its memory | Edit settings, restart | **`Ctrl p m`**: off for that session only |
@@ -75,8 +75,8 @@ The status bar, left half and right half of a wide terminal:
 | a coloured block: `NORMAL`, `PANE`, `LOCKED` … | the mode, in the mode's colour (the session's name in the tab bar takes the same colour) |
 | `api` | the folder or repository the focused pane works in |
 | ` feat/refunds` | the branch (`@a1b2c3d` when detached) |
-| `↓3 main` | three commits behind its base: the pull request's base branch, else the default branch |
-| `↑1` `↓2` | commits to push and to pull against the branch's own upstream |
+| `↓3 behind main` | three commits behind its base: the pull request's base branch, else the default branch |
+| `↑1 to push` `↓2 to pull` | against the branch's own copy on the remote |
 | `+2` `~1` `?1` | staged, changed, untracked files |
 | ` #128` then a check, a cross or a clock | the pull request and its checks; `approved`, `changes requested`, `draft`, `merged` |
 | red `conflicts with main` | bringing the base in would conflict (nothing is touched), or the pull request says so |
@@ -204,7 +204,7 @@ flowchart LR
         W["watcher<br/>zellij's session files, once a second"] --> C["closed panes and tabs"]
         W --> G["per work tree: status, base,<br/>conflict forecast, pull request"]
         G --> U["update when safe<br/>(fast-forward, rebase, merge)"]
-        G --> B["status bar · tab bar<br/>(zellij pipe)"]
+        G --> B["status bar · tab bar<br/>(a file they read)"]
         G --> L["Claude Code status line"]
     end
     subgraph back["Coming back"]
@@ -219,8 +219,9 @@ flowchart LR
 
 - **`zellij-claude`** is one Python file, no dependencies. Claude Code hooks tell it which conversation runs in which pane; it matches panes to zellij's saved layout by geometry.
 - **Before you attach** to a dead session, the shell wrapper runs `zellij-claude sync`: the saved layout is rewritten so each Claude pane starts with `--resume`, and zellij's own bars are pointed at the new ones.
-- **The watcher** (`zellij-claude watch`, one per machine, started on demand, exits when no session runs, restarts itself after an upgrade) reads zellij's session files once a second. One thread remembers what was closed and revives a session that came back without the fix. A second keeps the work tree records, and pipes what the bars show into each session (`zellij pipe`); slow work (fetch, the GitHub CLI, an update) runs in a small pool so the bars never wait for it.
-- **Three small WASM plugins.** `status-bar` and `tab-bar` are forks of zellij 0.42.2's own, with a second renderer and a pipe input. `zc-helper` receives the keys (`MessagePlugin`) and runs `zellij-claude` on the host, so nothing flashes on screen.
+- **The watcher** (`zellij-claude watch`, one per machine, started on demand, exits when no session runs, restarts itself after an upgrade) reads zellij's session files once a second. One thread remembers what was closed and revives a session that came back without the fix. A second keeps the work tree records and leaves what the bars show in a small file per session, in the directory zellij gives its plugins as `/tmp`; the bar on screen reads it once a second. Slow work (fetch, the GitHub CLI, an update) runs in a small pool so nothing waits for it.
+- **No periodic zellij calls.** The watcher reads zellij's files and writes its own. It calls the zellij CLI only for what a key asks for (reopen, the menu), for a revive after a crash, and once for a session that has no saved layout yet. An earlier build piped the bars' data in with `zellij pipe` every few seconds, and a session with 46 panes froze under it: every CLI call is a client that connects and leaves, and zellij touches its panes for each.
+- **Three small WASM plugins.** `status-bar` and `tab-bar` are forks of zellij 0.42.2's own, with a second renderer and a file to read. `zc-helper` receives the keys (`MessagePlugin`) and runs `zellij-claude` on the host, so nothing flashes on screen.
 
 ## Commands
 
@@ -246,7 +247,7 @@ Everything it does is logged to `~/.local/state/zellij-claude/log`.
 <details>
 <summary><b>How do I show the git branch and the pull request in zellij's status bar?</b></summary>
 
-Plain zellij cannot: its status bar knows modes and keys, and a plugin is not told a pane's directory. zellij-claude runs a small watcher beside zellij that reads each pane's directory from zellij's session files, asks git and the GitHub CLI, and pipes the result into its own build of the status bar.
+Plain zellij cannot: its status bar knows modes and keys, and a plugin is not told a pane's directory. zellij-claude runs a small watcher beside zellij that reads each pane's directory from zellij's session files, asks git and the GitHub CLI, and leaves the result in a file that its own build of the status bar reads.
 </details>
 
 <details>

@@ -2487,15 +2487,18 @@ def tree_spans(info, auto):
         out.append(span("!%d" % info["conflicted"], "red", 1, True))
     if info["merge"] == "conflict":
         out.append(span("%s conflicts with %s" % (g["warn"], info["base_name"]), "red", 1, True))
+    elif info["behind"] and info["is_default"]:
+        # the default branch is measured against its own remote copy: say so in plain words
+        out.append(span("↓%d to pull" % info["behind"], "orange", 2))
     elif info["behind"]:
-        out.append(span("↓%d %s" % (info["behind"], info["base_name"]), "orange", 2))
+        out.append(span("↓%d behind %s" % (info["behind"], info["base_name"]), "orange", 2))
     if info["upstream"] and not info["is_default"]:
         if info["up_ahead"]:
-            out.append(span("↑%d" % info["up_ahead"], "green", 4))
+            out.append(span("↑%d to push" % info["up_ahead"], "green", 4))
         if info["up_behind"]:
-            out.append(span("↓%d" % info["up_behind"], "cyan", 4))
+            out.append(span("↓%d to pull" % info["up_behind"], "cyan", 4))
     elif info["is_default"] and info["ahead"]:
-        out.append(span("↑%d" % info["ahead"], "green", 4))
+        out.append(span("↑%d to push" % info["ahead"], "green", 4))
     for key, sign, colour, priority in (("staged", "+", "green", 5), ("changed", "~", "yellow", 5),
                                         ("untracked", "?", "dim", 6)):
         if info[key]:
@@ -2631,22 +2634,31 @@ def keep_tree(name, repo, focused, busy, sids, pool, force=False):
     return info
 
 
-# 2026-12-11: a session froze about an hour after the watcher began to call the zellij CLI every
-# few seconds (one `zellij pipe` per change, a `dump-layout` every 3 s for a session without a
-# fresh layout file). Until the bars get their data another way, the watcher makes no periodic
-# zellij call at all: the work tree records, the menu and Claude Code's status line go on.
-CALL_ZELLIJ = os.environ.get("ZELLIJ_CLAUDE_CALL_ZELLIJ") == "1"
+# How the bars get their data: a small file per session in zellij's temp directory, which every
+# plugin sees as /tmp; a bar reads it on a timer while its tab is on screen (zc_ui::Feed).
+#
+# The first version piped the data in (`zellij pipe`, one call per change) and asked zellij for
+# the layout of a session without a fresh layout file (`dump-layout`, every 3 s). About an hour
+# into that, a session with 46 panes froze: zellij's writer thread sat in tcdrain on one pane,
+# holding the lock the screen thread waited for, while the pane readers waited for the screen.
+# Every CLI call is a client that connects and leaves, which makes zellij touch its panes. So
+# the watcher makes no periodic zellij call any more: only what a key asks for (reopen, the
+# menu), a revive after a crash, and one layout query for a session that has no layout file yet.
+def bars_dir():
+    """zellij's temp directory (<temp dir>/zellij-<uid>), /tmp to its plugins."""
+    tmp = os.environ.get("TMPDIR")
+    if not tmp and sys.platform == "darwin":
+        tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True,
+                             text=True).stdout.strip()
+    return os.path.join(tmp or "/tmp", "zellij-%d" % os.getuid())
 
 
-def push_ui(name, text):
-    """Pipes a session's state to its bars. stdin must be closed (an open one makes `zellij pipe`
-    wait for more input) and a stuck call is given up on: the next round sends again."""
-    try:
-        return subprocess.run(["zellij", "-s", name, "pipe", "--name", "zc-ui", "--", text],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=3).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+def write_bars(name, payload):
+    path = os.path.join(bars_dir(), "zc-ui-%s.json" % re.sub(r"[^A-Za-z0-9._-]", "_", name))
+    tmp = path + ".tmp%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(payload, f, ensure_ascii=False, sort_keys=True)
+    os.replace(tmp, path)
 
 
 def ui_tick(name, st, pool, force=False):
@@ -2663,9 +2675,9 @@ def ui_tick(name, st, pool, force=False):
         age = now - os.path.getmtime(os.path.join(info_root(), name, "session-layout.kdl"))
     except OSError:
         age = None
-    if CALL_ZELLIJ and (view is None or age is None or age > 15) and now - ui.get("dumped", 0) > 3:
-        # zellij saves no layout for a session nobody has changed yet (and only once a minute
-        # with its default interval): ask it for the layout as it is now
+    if view is None and age is None and "dumped" not in ui:
+        # zellij saves no layout for a session nobody has changed yet: ask it once for the
+        # layout as it is now (once: see the note above write_bars about calling zellij)
         ui["dumped"] = now
         try:
             view = view_of(zj(name, "dump-layout"), mtext) or view
@@ -2751,14 +2763,14 @@ def ui_tick(name, st, pool, force=False):
     if record != ui.get("record"):
         write_json(os.path.join(UI_STATE, name + ".json"), record)
         ui["record"] = record
-    if CALL_ZELLIJ and (text != ui["sent"] or now - ui["sent_at"] > 20):
-        if push_ui(name, text):
-            ui["sent"], ui["sent_at"] = text, now
+    if text != ui["sent"] or now - ui["sent_at"] > 20:  # also a sign of life: bars drop data 90 s old
+        write_bars(name, dict(payload, at=now))
+        ui["sent"], ui["sent_at"] = text, now
 
 
 def ui_loop(state):
-    """The watcher's second thread: git, pull requests and the bars, once a second. Slow work
-    (fetch, the GitHub CLI, an update) runs in a small pool so the bars never wait for it."""
+    """The watcher's second thread: git, pull requests and the data for the bars, once a second.
+    Slow work (fetch, the GitHub CLI, an update) runs in a small pool so nothing waits for it."""
     pool = ThreadPoolExecutor(max_workers=3)
     errors, poked = {}, 0
     while True:

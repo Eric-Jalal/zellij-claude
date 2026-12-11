@@ -302,6 +302,9 @@ pub struct PaneUi {
 
 #[derive(Deserialize, Default, Clone, PartialEq, Debug)]
 pub struct UiState {
+    /// when the watcher wrote this (seconds since 1970); data much older than that is not shown
+    #[serde(default)]
+    pub at: f64,
     /// "nerd" or "plain": the host's choice ([ui] icons in config.ini) wins over the plugin's own
     /// configuration, so one setting covers both bars in every session
     #[serde(default)]
@@ -328,6 +331,66 @@ impl UiState {
             "plain" => Icons::Plain,
             _ => configured,
         }
+    }
+}
+
+/// How the bars get their data: the watcher writes a small file per session into the directory
+/// zellij gives every plugin as `/tmp`, and a bar reads it on a timer while its tab is the one on
+/// screen. Reading a file asks nothing of zellij. (The first version piped the data in with
+/// `zellij pipe` every few seconds; every such call is a client that connects and leaves, and a
+/// session with many busy panes froze under it.)
+#[derive(Default)]
+pub struct Feed {
+    pub session: Option<String>,
+    raw: String,
+}
+
+impl Feed {
+    fn path(session: &str) -> String {
+        let safe: String = session
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' })
+            .collect();
+        format!("/tmp/zc-ui-{}.json", safe)
+    }
+
+    /// The session's state when the file changed since the last look; None otherwise. A file the
+    /// watcher has not refreshed for 90 seconds counts as empty: the watcher is gone.
+    pub fn poll(&mut self) -> Option<UiState> {
+        let session = self.session.as_ref()?;
+        let raw = std::fs::read_to_string(Feed::path(session)).unwrap_or_default();
+        if raw == self.raw {
+            return None;
+        }
+        self.raw = raw;
+        let mut ui = UiState::parse(&self.raw).unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        if now > 0.0 && ui.at > 0.0 && now - ui.at > 90.0 {
+            ui = UiState {
+                icons: ui.icons,
+                ..Default::default()
+            };
+        }
+        Some(ui)
+    }
+
+    /// Seconds between two looks of a bar that is on screen. Bars of other tabs keep no timer.
+    pub const EVERY: f64 = 1.0;
+}
+
+/// Whether the tab a plugin pane sits in is the active one (true while that is not known yet).
+pub fn on_screen(tabs: &[TabInfo], panes: &PaneManifest, plugin_id: u32) -> bool {
+    let mine = panes
+        .panes
+        .iter()
+        .find(|(_, list)| list.iter().any(|p| p.is_plugin && p.id == plugin_id))
+        .map(|(tab, _)| *tab);
+    match (mine, tabs.iter().find(|t| t.active)) {
+        (Some(mine), Some(active)) => mine == active.position,
+        _ => true,
     }
 }
 
