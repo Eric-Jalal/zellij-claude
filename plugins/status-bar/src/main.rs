@@ -211,7 +211,7 @@ impl ZellijPlugin for State {
         set_selectable(false);
         // zc: a file: plugin needs these to receive ModeUpdate/TabUpdate/PaneUpdate and the data
         // zellij-claude pipes in (granted ahead in permissions.kdl)
-        request_permission(&[
+        zc_ui::request_permission_in_turn(&[
             PermissionType::ReadApplicationState,
             PermissionType::ReadCliPipes,
         ]);

@@ -41,7 +41,7 @@ impl ZellijPlugin for State {
         self.icons = Icons::from_config(&configuration);
         set_selectable(false);
         // granted ahead in zellij's permissions.kdl: a one-line bar cannot show the prompt
-        request_permission(&[
+        zc_ui::request_permission_in_turn(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
             PermissionType::ReadCliPipes,

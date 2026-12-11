@@ -47,7 +47,10 @@ register_plugin!(State);
 impl ZellijPlugin for State {
     fn load(&mut self, _configuration: BTreeMap<String, String>) {
         set_selectable(false);
-        request_permission(&[PermissionType::RunCommands, PermissionType::ReadApplicationState]);
+        zc_ui::request_permission_in_turn(&[
+            PermissionType::RunCommands,
+            PermissionType::ReadApplicationState,
+        ]);
         subscribe(&[
             EventType::PermissionRequestResult,
             EventType::ModeUpdate,

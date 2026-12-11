@@ -37,7 +37,7 @@ def clean_env(extra=None):
 
 
 class Client:
-    def __init__(self, config, name, cols=200, rows=40, cwd=None, env=None):
+    def __init__(self, config, name, cols=200, rows=40, cwd=None, env=None, layout=None):
         self.config, self.name, self.cols, self.nrows = os.path.abspath(config), name, cols, rows
         self.env = clean_env(env)
         self.out = bytearray()
@@ -61,7 +61,8 @@ class Client:
             os.chdir(cwd or os.path.expanduser("~"))
             hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
             resource.setrlimit(resource.RLIMIT_NOFILE, (min(10240, hard), hard))
-            os.execvpe("zellij", ["zellij", "--config", self.config, "attach", "-c", name], self.env)
+            args = ["attach", "-c", name] if layout is None else ["--session", name, "--new-session-with-layout", layout]
+            os.execvpe("zellij", ["zellij", "--config", self.config] + args, self.env)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
     def pump(self, secs):

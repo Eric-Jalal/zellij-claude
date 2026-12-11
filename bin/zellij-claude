@@ -786,6 +786,44 @@ COPY_EVERY = 10
 REVIVE_WINDOW = 900       # only a server younger than this is revived
 
 
+# What zellij-claude's plugins may do. zellij asks in the plugin's own pane; a one-line bar has
+# little room for the question and a hidden helper has no pane at all, so the answers are written
+# into zellij's permissions.kdl ahead (zellij keys the file by the plugin's path).
+PERMISSIONS = {"status-bar.wasm": ["ReadApplicationState", "ReadCliPipes"],
+               "tab-bar.wasm": ["ReadApplicationState", "ChangeApplicationState", "ReadCliPipes"],
+               "zc-helper.wasm": ["RunCommands", "ReadApplicationState"]}
+
+
+def grant_permissions(plugins=None, remove=False):
+    """Adds (or removes) the entries of the plugins in a directory. Returns whether the file
+    changed. zellij rewrites this file whenever any plugin of any session loads, without a lock:
+    two sessions starting together can lose each other's entries, so the watcher looks again
+    every few seconds and puts ours back."""
+    plugins = plugins or PLUGINS
+    path = os.path.join(CACHE, "permissions.kdl")
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    entries = dict(re.findall(r'(?ms)^"((?:[^"\\]|\\.)*)" \{\n(.*?)^\}', text))
+    changed = False
+    for name, perms in PERMISSIONS.items():
+        key = os.path.join(plugins, name)
+        if remove:
+            changed |= entries.pop(key, None) is not None
+        elif os.path.exists(key) and not set(perms) <= set(entries.get(key, "").split()):
+            entries[key] = "".join("    %s\n" % perm for perm in perms)
+            changed = True
+    if changed:
+        os.makedirs(CACHE, exist_ok=True)
+        tmp = path + ".zc-tmp%d" % os.getpid()
+        with open(tmp, "w") as f:
+            f.write("".join('"%s" {\n%s}\n' % (k, body) for k, body in entries.items()))
+        os.replace(tmp, path)
+    return changed
+
+
 def own_bars(text):
     """Points zellij's own status bar and tab bar at zellij-claude's, where those are installed."""
     for stock, own in OWN_BARS.items():
@@ -1395,7 +1433,15 @@ def watch():
     me = os.path.abspath(__file__)
     version = os.path.getmtime(me)
     threading.Thread(target=ui_loop, args=(state,), daemon=True).start()
+    granted = 0
     while True:
+        if time.time() - granted > 5:
+            granted = time.time()
+            try:
+                if grant_permissions():
+                    log("watch: the plugins' entries were missing from zellij's permissions.kdl; written again")
+            except Exception as e:
+                log("watch: permissions error %r" % e)
         try:
             changed = os.path.getmtime(me) != version
         except OSError:
@@ -3030,10 +3076,14 @@ def segment(cwd, sid=None):
     status line. Empty when the watcher has no fresh record of the work tree."""
     parts = []
     top = find_top(cwd) if cwd else None
+    named = False
     if top is None and sid:  # a session started above its repositories: where it worked last
         top = (read_json(os.path.join(CLAUDE_STATE, sid + ".json")) or {}).get("work")
+        named = True
     tree = saved_tree(top) if top else None
     if tree and time.time() - (tree.get("status_at") or 0) < 120:
+        if named:
+            parts.append(paint(tree["name"], "", True))
         for s in tree_spans(tree, tree.get("auto", "off") != "off"):
             if s["p"] <= 6:
                 parts.append(paint(s["t"], s["c"], s.get("b", False)))

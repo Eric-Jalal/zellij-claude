@@ -331,6 +331,18 @@ impl UiState {
     }
 }
 
+/// Asks zellij for a plugin's permissions, each plugin instance in its own turn.
+///
+/// zellij rewrites its permissions file (truncate, then write) every time a request is answered,
+/// also when the answer came from that very file. A plugin that asks at that instant reads an
+/// empty file and puts a permission question on screen. A session starts its bars and helpers by
+/// the dozen, so each waits a few milliseconds of its own (by plugin id) before it asks.
+pub fn request_permission_in_turn(permissions: &[PermissionType]) {
+    let turn = (get_plugin_ids().plugin_id % 64) as u64;
+    std::thread::sleep(std::time::Duration::from_millis(turn * 25));
+    request_permission(permissions);
+}
+
 /// The terminal pane the user is in: the focused floating pane while floating panes show,
 /// the focused tiled pane otherwise. None when a plugin pane has the focus.
 pub fn focused_terminal(tabs: &[TabInfo], panes: &PaneManifest) -> Option<u32> {

@@ -92,11 +92,11 @@ pid, fd = spawn()
 pump(fd, 8)
 mark = 0
 txt = screen_text(0)
-check("normal-mode bar shows Alt + ... Reopen", "Reopen" in txt and "Alt" in txt, txt[-600:])
+check("normal-mode bar shows Alt ... u reopen", "u reopen" in txt.lower() and "Alt" in txt, txt[-600:])
 mark = len(out)
 key(fd, b"\x10", 1.0)  # Ctrl p
 txt = screen_text(mark)
-check("pane-mode bar shows <u> Reopen", "Reopen" in txt, txt[-800:])
+check("pane-mode bar shows u reopen", "u reopen" in txt.lower(), txt[-800:])
 key(fd, b"\x1b", 0.8)  # Esc back to normal
 meta = open(os.path.join(zc.info_root(), NAME, "session-metadata.kdl")).read()
 blocks = [b for b in meta.split("    pane {") if 'plugin_url "zc-helper"' in b]
