@@ -302,6 +302,10 @@ pub struct PaneUi {
 
 #[derive(Deserialize, Default, Clone, PartialEq, Debug)]
 pub struct UiState {
+    /// "nerd" or "plain": the host's choice ([ui] icons in config.ini) wins over the plugin's own
+    /// configuration, so one setting covers both bars in every session
+    #[serde(default)]
+    pub icons: String,
     /// by terminal pane id
     #[serde(default)]
     pub panes: BTreeMap<String, PaneUi>,
@@ -316,6 +320,14 @@ pub struct UiState {
 impl UiState {
     pub fn parse(payload: &str) -> Option<UiState> {
         serde_json::from_str(payload).ok()
+    }
+
+    pub fn icons(&self, configured: Icons) -> Icons {
+        match self.icons.as_str() {
+            "nerd" => Icons::Nerd,
+            "plain" => Icons::Plain,
+            _ => configured,
+        }
     }
 }
 

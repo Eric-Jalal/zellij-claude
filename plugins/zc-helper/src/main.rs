@@ -1,9 +1,16 @@
 //! zc-helper: a background zellij plugin for zellij-claude.
 //!
-//! * The reopen shortcuts send it `MessagePlugin { name "zc-reopen"; payload "pane"|"tab"|"last" }`;
-//!   it runs `zellij-claude reopen <payload>` on the host, so nothing flashes on screen.
-//! * On load it runs `zellij-claude ensure-watch`, so every session (also one brought back from the
-//!   session manager) has the watcher that remembers closed panes and tabs.
+//! * The zellij-claude keys send it a `MessagePlugin`; it runs `zellij-claude` on the host, so
+//!   nothing flashes on screen:
+//!
+//!   | name        | payload            | runs                                              |
+//!   |-------------|--------------------|---------------------------------------------------|
+//!   | `zc-reopen` | `pane` `tab` `last`| `zellij-claude reopen <payload>`                  |
+//!   | `zc-menu`   | `open`             | `zellij-claude menu --pane <focused pane>`        |
+//!   | `zc-memory` | `toggle`           | `zellij-claude memory-toggle --pane <focused>`    |
+//!
+//! * On load it runs `zellij-claude ensure-watch`, so every session (also one brought back from
+//!   the session manager) has the watcher behind the bars and the reopen keys.
 //!
 //! Permissions (RunCommands, ReadApplicationState) are granted ahead in zellij's permissions.kdl.
 use std::collections::BTreeMap;
@@ -17,10 +24,10 @@ const DEFAULT_BIN: &str = match option_env!("ZELLIJ_CLAUDE_BIN") {
     None => "$HOME/.local/bin/zellij-claude",
 };
 
-fn zellij_claude(args: &[&str]) {
+fn zellij_claude(args: &[String]) {
     let script = format!("exec \"${{ZELLIJ_CLAUDE_BIN:-{}}}\" \"$@\"", DEFAULT_BIN);
     let mut cmd: Vec<&str> = vec!["/bin/sh", "-c", script.as_str(), "zellij-claude"];
-    cmd.extend_from_slice(args);
+    cmd.extend(args.iter().map(|s| s.as_str()));
     run_command(&cmd, BTreeMap::new());
 }
 
@@ -29,7 +36,9 @@ struct State {
     granted: bool,
     session: Option<String>,
     server_pid: Option<u32>,
-    pending: Vec<String>,
+    tabs: Vec<TabInfo>,
+    panes: PaneManifest,
+    pending: Vec<Vec<String>>,
     watch_started: bool,
 }
 
@@ -39,7 +48,12 @@ impl ZellijPlugin for State {
     fn load(&mut self, _configuration: BTreeMap<String, String>) {
         set_selectable(false);
         request_permission(&[PermissionType::RunCommands, PermissionType::ReadApplicationState]);
-        subscribe(&[EventType::PermissionRequestResult, EventType::ModeUpdate]);
+        subscribe(&[
+            EventType::PermissionRequestResult,
+            EventType::ModeUpdate,
+            EventType::TabUpdate,
+            EventType::PaneUpdate,
+        ]);
         self.server_pid = Some(get_plugin_ids().zellij_pid);
         // launched by a keybinding in a session without load_plugins: it opens as a floating
         // pane, so get out of sight at once
@@ -54,6 +68,8 @@ impl ZellijPlugin for State {
                     self.session = mode_info.session_name;
                 }
             },
+            Event::TabUpdate(tabs) => self.tabs = tabs,
+            Event::PaneUpdate(panes) => self.panes = panes,
             _ => {},
         }
         self.flush();
@@ -61,11 +77,26 @@ impl ZellijPlugin for State {
     }
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
-        if message.name == "zc-reopen" {
-            let what = message.payload.unwrap_or_else(|| "last".to_string());
-            if matches!(what.as_str(), "pane" | "tab" | "last") {
-                self.pending.push(what);
+        let payload = message.payload.unwrap_or_default();
+        let command: Option<Vec<&str>> = match (message.name.as_str(), payload.as_str()) {
+            ("zc-reopen", "pane") | ("zc-reopen", "tab") | ("zc-reopen", "last") => {
+                Some(vec!["reopen", payload.as_str()])
+            },
+            ("zc-reopen", "") => Some(vec!["reopen", "last"]),
+            ("zc-menu", _) => Some(vec!["menu"]),
+            ("zc-memory", _) => Some(vec!["memory-toggle"]),
+            _ => None,
+        };
+        if let Some(command) = command {
+            let mut command: Vec<String> = command.iter().map(|s| s.to_string()).collect();
+            if message.name != "zc-reopen" {
+                // the pane the key was pressed in (the host's own view of the focus is a second old)
+                if let Some(pane) = zc_ui::focused_terminal(&self.tabs, &self.panes) {
+                    command.push("--pane".to_string());
+                    command.push(pane.to_string());
+                }
             }
+            self.pending.push(command);
             self.flush();
         }
         false
@@ -87,12 +118,11 @@ impl State {
         }
         if !self.watch_started {
             self.watch_started = true;
-            zellij_claude(&["ensure-watch"]);
+            zellij_claude(&["ensure-watch".to_string()]);
         }
-        for what in self.pending.drain(..) {
-            let mut args: Vec<&str> = vec!["reopen", what.as_str()];
-            args.extend(target.iter().map(|s| s.as_str()));
-            zellij_claude(&args);
+        for mut command in self.pending.drain(..) {
+            command.extend(target.iter().cloned());
+            zellij_claude(&command);
         }
     }
 }

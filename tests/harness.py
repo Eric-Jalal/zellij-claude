@@ -27,6 +27,8 @@ def load_zc():
 
 
 def clean_env(extra=None):
+    """The environment without the zellij session the tests may be run from; `extra` on top
+    (ZELLIJ_CLAUDE_STATE and friends give the session its own zellij-claude)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZELLIJ")}
     env["TERM"] = "xterm-256color"
     env["COLORTERM"] = "truecolor"

@@ -98,17 +98,13 @@ impl ZellijPlugin for State {
         if message.name != zc_ui::PIPE {
             return false;
         }
-        if let PipeSource::Cli(pipe_id) = &message.source {
-            unblock_cli_pipe_input(pipe_id);
-        }
         match message.payload.as_deref().and_then(UiState::parse) {
-            Some(ui) if ui.tabs != self.ui.tabs => {
-                self.ui = ui;
-                true
-            },
             Some(ui) => {
+                let icons = ui.icons(self.icons);
+                let changed = ui.tabs != self.ui.tabs || icons != self.icons;
+                self.icons = icons;
                 self.ui = ui;
-                false
+                changed
             },
             None => false,
         }

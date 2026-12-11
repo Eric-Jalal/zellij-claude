@@ -705,8 +705,8 @@ def rewrite(name, dry=False, gen=None):
     out = own_bars(out)
     if dry or out == text:
         return report
-    if out.count(STATUS_BAR) > text.count(STATUS_BAR):
-        report.append("%s: status bars switched to the one with the reopen shortcuts" % name)
+    if out.count(PLUGINS) > text.count(PLUGINS):
+        report.append("%s: bars switched to zellij-claude's" % name)
     bdir = os.path.join(STATE, "backups")
     os.makedirs(bdir, exist_ok=True)
     shutil.copy2(lpath, os.path.join(bdir, "%s-%s.kdl" % (name, time.strftime("%Y%m%d-%H%M%S"))))
@@ -773,7 +773,11 @@ WATCH_LOCK = os.path.join(STATE, "watch.lock")
 CLOSED = os.path.join(STATE, "closed")
 COPIES = os.path.join(STATE, "layouts")
 TMP = os.path.join(STATE, "tmp")
-STATUS_BAR = os.path.join(HOME, ".config/zellij/plugins/status-bar.wasm")
+PLUGINS = os.path.join(os.environ.get("ZELLIJ_CONFIG_DIR") or os.path.join(HOME, ".config/zellij"), "plugins")
+# zellij writes a plugin alias into a saved layout as the location it stood for at the time, so
+# a session saved with zellij's own bars comes back with them unless the layout is pointed at ours
+OWN_BARS = {"zellij:status-bar": os.path.join(PLUGINS, "status-bar.wasm"),
+            "zellij:tab-bar": os.path.join(PLUGINS, "tab-bar.wasm")}
 KEEP_CLOSED = 30
 WATCH_TICK = 1.0
 WATCH_IDLE_EXIT = 600     # no live session for this long: the watcher ends (ensure-watch restarts it)
@@ -782,10 +786,11 @@ REVIVE_WINDOW = 900       # only a server younger than this is revived
 
 
 def own_bars(text):
-    """Point the built-in status bar at the one that shows the reopen shortcuts, if it is installed."""
-    if not os.path.exists(STATUS_BAR):
-        return text
-    return text.replace('location="zellij:status-bar"', 'location="file:%s"' % STATUS_BAR)
+    """Points zellij's own status bar and tab bar at zellij-claude's, where those are installed."""
+    for stock, own in OWN_BARS.items():
+        if os.path.exists(own):
+            text = text.replace('location="%s"' % stock, 'location="file:%s"' % own)
+    return text
 
 
 _SOCKDIR = None
@@ -985,8 +990,9 @@ def tab_layout(view, tab, entries, targets=None):
     for k, (orig, leaf) in enumerate(zip(tab_leaves(tab["node"]), tab_leaves(node))):
         plug = leaf.child("plugin")
         if plug is not None:
-            if plug.prop("location") == "zellij:status-bar" and os.path.exists(STATUS_BAR):
-                plug.set_prop("location", "file:" + STATUS_BAR)
+            own = OWN_BARS.get(plug.prop("location"))
+            if own and os.path.exists(own):
+                plug.set_prop("location", "file:" + own)
             continue
         if targets is not None:
             if k in targets:
@@ -1554,7 +1560,8 @@ GIT_ENV = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_A
                GIT_EDITOR="true", GIT_SEQUENCE_EDITOR="true", GIT_MERGE_AUTOEDIT="no")
 OPS = (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
        ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect"))
-QUIET = 15            # seconds a branch must have stood still before it is updated by itself
+# seconds a branch must have stood still before it is updated by itself
+QUIET = int(os.environ.get("ZELLIJ_CLAUDE_QUIET") or 15)
 GIT = {}              # work tree -> its record (the watcher's memory)
 _REPO, _HOSTS, _FETCHED = {}, {}, {}
 
@@ -2499,10 +2506,23 @@ def ui_tick(name, st, pool, force=False):
     now = time.time()
     ui = st.setdefault("ui", {"sent": None, "sent_at": 0, "dirs": {}, "seen": {}})
     with open(os.path.join(info_root(), name, "session-metadata.kdl")) as f:
-        meta = meta_state(f.read())
+        mtext = f.read()
+    meta = meta_state(mtext)
     if not meta["tabs"]:
         return
     view = st.get("base")
+    try:
+        age = now - os.path.getmtime(os.path.join(info_root(), name, "session-layout.kdl"))
+    except OSError:
+        age = None
+    if (view is None or age is None or age > 15) and now - ui.get("dumped", 0) > 3:
+        # zellij saves no layout for a session nobody has changed yet (and only once a minute
+        # with its default interval): ask it for the layout as it is now
+        ui["dumped"] = now
+        try:
+            view = view_of(zj(name, "dump-layout"), mtext) or view
+        except Exception:
+            pass
     if view is not None:
         for pid, p in view["panes"].items():
             if p["leaf"] is not None:
@@ -2530,7 +2550,7 @@ def ui_tick(name, st, pool, force=False):
     infos = {repo[0]: keep_tree(name, repo, t["focused"], t["busy"], t["sids"], pool, force)
              for repo, t in trees.items()}
     g = glyphs()
-    payload = {"v": 1, "panes": {}, "tabs": {}, "alerts": []}
+    payload = {"v": 1, "icons": config()["icons"], "panes": {}, "tabs": {}, "alerts": []}
     marks = {}
     for pid, p in sorted(panes.items()):
         info = infos.get(p["top"])
