@@ -113,13 +113,13 @@ ORANGE, GREEN, BLUE, MAUVE = E + "38;5;215m", E + "38;5;114m", E + "38;5;111m", 
 left = "\n".join([
     "", " %s✳ Claude Code%s  %sclaude --resume 3e5891ce …%s" % (ORANGE, R, DIM, R), "",
     " %s>%s split the invoice handler into three" % (DIM, R), "",
-    " %s⏺%s The refunds path first: it has the fewest callers." % (GREEN, R), "",
-    " %s⏺%s %sUpdate%s(refunds.go)" % (GREEN, R, B, R),
+    " %s●%s The refunds path first: it has the fewest callers." % (GREEN, R), "",
+    " %s●%s %sUpdate%s(refunds.go)" % (GREEN, R, B, R),
     "   %s⎿  Updated refunds.go with 24 additions and 3 removals%s" % (DIM, R), "",
-    " %s⏺%s %sBash%s(go test ./...)" % (GREEN, R, B, R),
+    " %s●%s %sBash%s(go test ./...)" % (GREEN, R, B, R),
     "   %s⎿  ok   acme/api/billing   0.412s%s" % (DIM, R),
     "   %s   ok   acme/api/refunds   0.198s%s" % (DIM, R), "",
-    " %s⏺%s Two handlers are done and tested. The branch is three commits" % (GREEN, R),
+    " %s●%s Two handlers are done and tested. The branch is three commits" % (GREEN, R),
     "   behind main and comes in cleanly; the invoice path is next.", "",
     " %s%s%s" % (DIM, "─" * 70, R), " %s>%s " % (DIM, R), ""])
 right = "\n".join([
@@ -167,63 +167,7 @@ def zellij_config():
     return cfg
 
 
-COLS, ROWS = 170, 34
-c = Client(zellij_config(), SESSION, cols=COLS, rows=ROWS, env=ZC_ENV, layout=layout, cwd=WORK)
-os.makedirs(opt.out, exist_ok=True)
-
-
-def shot(name, first=0, last=None):
-    path = os.path.join(opt.out, name)
-    c.png(path, first, last, font=opt.font)
-    print("wrote", os.path.relpath(path))
-
-
-def wait_for(text, where, secs=40):
-    end = time.time() + secs
-    while time.time() < end:
-        c.pump(0.5)
-        if text in where():
-            return True
-    print("  (never saw %r)" % text)
-    return False
-
-
-try:
-    c.pump(6)
-    # the left pane is a Claude session, as far as zellij-claude knows
-    sid = "3e5891ce-0000-4000-8000-000000000128"
-    born = load_zc().server_id(NAME)
-    write(os.path.join(STATE, "sessions", NAME, "0-%d.json" % born), json.dumps({
-        "server_pid": 0, "server_start": time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(born)),
-        "name": NAME, "at": time.time(),
-        "panes": {"0": {"session_id": sid, "cwd": api, "pid": 0, "args": "claude"}}}))
-    wait_for("#128", lambda: c.row(-1))
-    wait_for("3 main", lambda: c.row(-1))
-    wait_for("memory on", lambda: c.row(-1))
-    c.pump(4)
-    shot("hero.png")
-    shot("bar-normal.png", ROWS - 1, ROWS)
-    shot("tabs.png", 0, 1)
-    c.key(b"\x10", 1.0)
-    shot("bar-pane.png", ROWS - 1, ROWS)
-    c.key(b"\x1b", 0.6)
-    c.key(b"\x14", 1.0)
-    shot("bar-tab.png", ROWS - 1, ROWS)
-    c.key(b"\x1b", 0.6)
-    c.key(b"\x07", 1.0)
-    shot("bar-locked.png", ROWS - 1, ROWS)
-    c.key(b"\x07", 0.6)
-    c.key(b"\x1bg", 0.5)
-    wait_for("Auto-update", lambda: "\n".join(c.rows()), 15)
-    c.pump(1.5)
-    shot("menu.png")
-    c.key(b"q", 2.0)
-    c.action("go-to-tab", "2")
-    wait_for("conflicts with main", lambda: c.row(-1))
-    c.pump(1)
-    shot("bar-conflict.png", ROWS - 1, ROWS)
-finally:
-    c.close()
+def stop_watcher():
     try:
         pid = int(open(os.path.join(STATE, "watch.lock")).read().split()[0])
         what = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True).stdout
@@ -231,3 +175,76 @@ finally:
             os.kill(pid, 15)
     except (OSError, ValueError, IndexError):
         pass
+
+
+def scene(cols, rows):
+    """The session at a size, with the left pane known as a Claude session."""
+    c = Client(CONFIG, NAME, cols=cols, rows=rows, env=ZC_ENV, layout=layout, cwd=WORK)
+    c.pump(6)
+    sid = "3e5891ce-0000-4000-8000-000000000128"
+    born = load_zc().server_id(NAME)
+    write(os.path.join(STATE, "sessions", NAME, "0-%d.json" % born), json.dumps({
+        "server_pid": 0, "server_start": time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(born)),
+        "name": NAME, "at": time.time(),
+        "panes": {"0": {"session_id": sid, "cwd": api, "pid": 0, "args": "claude"}}}))
+
+    def wait_for(text, where, secs=40):
+        end = time.time() + secs
+        while time.time() < end:
+            c.pump(0.5)
+            if text in where():
+                return True
+        print("  (never saw %r)" % text)
+        return False
+
+    def shot(name, first=0, last=None, left=0, right=None):
+        path = os.path.join(opt.out, name)
+        c.png(path, first, last, font=opt.font, left=left, right=right)
+        print("wrote", os.path.relpath(path))
+
+    wait_for("#128", lambda: c.row(-1))
+    wait_for("3 main", lambda: c.row(-1))
+    c.pump(3)
+    return c, shot, wait_for
+
+
+CONFIG = zellij_config()
+os.makedirs(opt.out, exist_ok=True)
+
+# the whole window, and the menu
+c, shot, wait_for = scene(150, 34)
+try:
+    shot("hero.png")
+    c.key(b"\x1bg", 0.5)
+    wait_for("Auto-update", lambda: "\n".join(c.rows()), 15)
+    c.pump(1.5)
+    shot("menu.png", 5, 29, 33, 117)
+finally:
+    c.close()
+time.sleep(2)
+
+# the bars of a wide terminal, in readable pieces
+WIDE, ROWS = 236, 12
+c, shot, wait_for = scene(WIDE, ROWS)
+try:
+    wait_for("memory on", lambda: c.row(-1))
+    c.pump(2)
+    shot("status-left.png", ROWS - 1, ROWS, 0, 80)
+    shot("status-right.png", ROWS - 1, ROWS, WIDE - 152, WIDE)
+    shot("tabs.png", 0, 1, 0, 60)
+    c.key(b"\x10", 1.0)
+    shot("status-pane.png", ROWS - 1, ROWS, 0, 128)
+    c.key(b"\x1b", 0.6)
+    c.key(b"\x14", 1.0)
+    shot("status-tab.png", ROWS - 1, ROWS, 0, 128)
+    c.key(b"\x1b", 0.6)
+    c.key(b"\x07", 1.0)
+    shot("status-locked.png", ROWS - 1, ROWS, WIDE - 152, WIDE)
+    c.key(b"\x07", 0.6)
+    c.action("go-to-tab", "2")
+    wait_for("conflicts with main", lambda: c.row(-1))
+    c.pump(1)
+    shot("status-conflict.png", ROWS - 1, ROWS, 0, 80)
+finally:
+    c.close()
+    stop_watcher()

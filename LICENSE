@@ -20,5 +20,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-plugins/status-bar is a modified copy of zellij's status-bar plugin (zellij 0.42.2,
-MIT License, Copyright (c) 2020 Zellij contributors; see plugins/status-bar/LICENSE-zellij.md).
+plugins/status-bar and plugins/tab-bar are modified copies of zellij's plugins of the same
+names (zellij 0.42.2, MIT License, Copyright (c) 2020 Zellij contributors; see LICENSE-zellij.md
+in each of the two directories).

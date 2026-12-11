@@ -106,8 +106,9 @@ class Client:
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env,
                               timeout=timeout)
 
-    def png(self, path, first=0, last=None, font=None, size=15, pad=10):
-        """Paints rows first..last of the screen the way the terminal shows them."""
+    def png(self, path, first=0, last=None, font=None, size=15, pad=10, left=0, right=None):
+        """Paints rows first..last (columns left..right) of the screen the way the terminal shows
+        them. Glyphs the font lacks are taken from the fallback fonts in ZC_SHOT_FALLBACK."""
         from PIL import Image, ImageDraw, ImageFont
         font_path = font or os.environ.get("ZC_SHOT_FONT") or os.path.expanduser(
             "~/Library/Fonts/HackNerdFontMono-Regular.ttf")
@@ -117,6 +118,25 @@ class Client:
         cw = int(round(regular.getlength("M")))
         ch = int(size * 1.45)
         last = self.nrows if last is None else last
+        right = self.cols if right is None else right
+        fallbacks = [ImageFont.truetype(f, size) for f in (os.environ.get("ZC_SHOT_FALLBACK") or
+                     "/System/Library/Fonts/Apple Symbols.ttf:/System/Library/Fonts/Menlo.ttc").split(":")
+                     if os.path.exists(f)]
+        known = {}
+
+        def drawn(font, char):
+            im = Image.new("L", (cw * 3, ch))
+            ImageDraw.Draw(im).text((0, 0), char, font=font, fill=255)
+            return im.tobytes()
+
+        def has(font, char):  # a font draws every character it lacks the same way
+            return drawn(font, char) != drawn(font, "\U0010fffe")
+
+        def font_for(char, wanted):
+            if char not in known:
+                known[char] = None if has(regular, char) else next((f for f in fallbacks if has(f, char)), None)
+            return known[char] or wanted
+
         named = {"black": "000000", "red": "cd3131", "green": "0dbc79", "brown": "e5e510",
                  "blue": "2472c8", "magenta": "bc3fbc", "cyan": "11a8cd", "white": "e5e5e5"}
 
@@ -130,19 +150,20 @@ class Client:
                 return tuple(int(default[i:i + 2], 16) for i in (0, 2, 4))
 
         base_bg, base_fg = "1e1e2e", "cdd6f4"
-        img = Image.new("RGB", (self.cols * cw + 2 * pad, (last - first) * ch + 2 * pad), rgb(base_bg, base_bg))
+        img = Image.new("RGB", ((right - left) * cw + 2 * pad, (last - first) * ch + 2 * pad), rgb(base_bg, base_bg))
         draw = ImageDraw.Draw(img)
         for y in range(first, last):
             line = self.screen.buffer[y]
-            for x in range(self.cols):
+            for x in range(left, right):
                 cell = line[x]
                 fg, bg = rgb(cell.fg, base_fg), rgb(cell.bg, base_bg)
                 if cell.reverse:
                     fg, bg = bg, fg
-                x0, y0 = pad + x * cw, pad + (y - first) * ch
+                x0, y0 = pad + (x - left) * cw, pad + (y - first) * ch
                 draw.rectangle([x0, y0, x0 + cw - 1, y0 + ch - 1], fill=bg)
                 if cell.data.strip():
-                    draw.text((x0, y0 + int(size * 0.12)), cell.data, font=bold if cell.bold else regular, fill=fg)
+                    draw.text((x0, y0 + int(size * 0.12)), cell.data,
+                              font=font_for(cell.data, bold if cell.bold else regular), fill=fg)
         img.save(path)
         return path
 

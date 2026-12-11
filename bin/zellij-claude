@@ -2939,6 +2939,29 @@ def toggle_memory(name, pane):
     return pref
 
 
+def clip_line(line, width):
+    """Cuts a painted line to `width` cells, keeping its colour codes."""
+    out, cells, i = [], 0, 0
+    while i < len(line):
+        m = re.match(r"\x1b\[[0-9;]*m", line[i:])
+        if m:
+            out.append(m.group(0))
+            i += len(m.group(0))
+            continue
+        if cells >= width - 1 and i < len(line) - 1 and re.sub(r"\x1b\[[0-9;]*m", "", line[i:]) != line[i]:
+            out.append("…\x1b[0m")
+            break
+        out.append(line[i])
+        cells += 1
+        i += 1
+    return "".join(out)
+
+
+def short_path(path, width):
+    path = path.replace(HOME, "~", 1) if path.startswith(HOME) else path
+    return path if len(path) <= width else "…" + path[-(width - 1):]
+
+
 def menu_lines(name, pane, message, picking):
     """The menu as text: what is known about the pane, then the keys."""
     _, rec = pane_record_ui(name, pane)
@@ -2950,7 +2973,7 @@ def menu_lines(name, pane, message, picking):
     info = tree_now(rec.get("top") or rec["cwd"])
     sid = rec.get("sid")
     title = info["name"] if info else (os.path.basename(rec["cwd"]) or rec["cwd"])
-    out += ["", "  " + paint(title, "", True) + paint("   " + (info["top"] if info else rec["cwd"]).replace(HOME, "~"), "dim"), ""]
+    out += ["", "  " + paint(title, "", True) + paint("   " + short_path(info["top"] if info else rec["cwd"], 60 - len(title)), "dim"), ""]
     if info:
         for label, text, colour in describe(info):
             out.append("  %s %s" % (paint("%-12s" % label, "dim"), paint(text, colour)))
@@ -2965,7 +2988,7 @@ def menu_lines(name, pane, message, picking):
         method = memory_sync_method(mdir)
         last = read_json(synced_path(mdir)) or {}
         if method is None:
-            sync = paint("no git remote for this memory (zellij-claude memory remote URL)", "dim")
+            sync = paint("no git remote set up (zellij-claude memory remote URL)", "dim")
         elif not pref["sync"]:
             sync = paint("off for this session", "dim")
         else:
@@ -3019,7 +3042,8 @@ def menu_ui(name, pane):
         w("\x1b[?25l")
         while True:
             lines, info, rec = menu_lines(name, pane, message, picking)
-            w("\x1b[H\x1b[2J" + "\r\n".join(lines))
+            width = shutil.get_terminal_size((78, 22)).columns
+            w("\x1b[H\x1b[2J" + "\r\n".join(clip_line(l, width) for l in lines))
             sys.stdout.flush()
             ready, _, _ = select.select([fd], [], [], 3)
             if not ready:
