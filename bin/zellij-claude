@@ -1,21 +1,45 @@
 #!/usr/bin/env python3
 """Keep Claude Code conversations alive across zellij session resurrection.
 
-snapshot      record which Claude conversation runs in which zellij pane
-hook          Claude Code hook entry point (SessionStart, Stop, SessionEnd)
-fix NAME      rewrite a dead session's saved layout so every Claude pane resumes
-fix-all       fix every dead session that has a pending snapshot
-sync          snapshot + fix-all (run by the zellij shell wrapper)
-check         dry run against the live sessions: show what a resurrection would run
-watch         the watcher: remembers every closed pane and tab, revives a session that came
-              back without the fix (one per machine; started by ensure-watch)
-ensure-watch  start the watcher unless it runs
-reopen WHAT   reopen the last closed pane|tab|last [--session NAME | --server-pid PID]
-closed [NAME] list what can be reopened
-revive NAME   put a live session's held Claude panes back on their conversations now
+Sessions
+  check         dry run against the live sessions: show what a resurrection would run
+  sync          snapshot + fix-all (run by the zellij shell wrapper)
+  snapshot      record which Claude conversation runs in which zellij pane
+  fix NAME      rewrite a dead session's saved layout so every Claude pane resumes
+  fix-all       fix every dead session that has a pending snapshot
+  revive NAME   put a live session's held Claude panes back on their conversations now
+  reopen WHAT   reopen the last closed pane|tab|last [--session NAME | --server-pid PID]
+  closed [NAME] list what can be reopened
+
+Git (for the work tree of DIR, default: here)
+  status [DIR]  branch, standing against the base branch, pull request, what an update would do
+  update [DIR]  fetch, then fast-forward, rebase or merge the base branch in, if that is safe
+                (--no-fetch: use what is already fetched)
+  undo [DIR]    put the branch back where it was before the last update
+  auto MODE [DIR]   keep this work tree up to date by itself: off | auto | rebase | merge
+
+Claude's memory (for the Claude session of a pane: --session NAME --pane ID, or --sid ID)
+  memory [on|off|toggle]   show, or switch the session's memory
+  memory providers         what the session can keep its memory in
+  memory provider ID       keep it there
+  memory sync              send the memory directory to its git remote now
+  memory remote URL        make the memory directory a git repository with this remote
+
+Plumbing
+  watch         the watcher: closed panes and tabs, revive, git and pull requests, the bars
+                (one per machine; started by ensure-watch, restarts itself after an upgrade)
+  ensure-watch  start the watcher unless it runs
+  hook          Claude Code hook entry point
+  menu          the pane menu (the Alt g key): --session NAME [--pane ID]
+  segment DIR [SESSION_ID]   branch, pull request and memory for a Claude Code status line
+  statusline    a whole Claude Code status line (reads Claude Code's JSON on stdin)
+  config        where the configuration is and what it says
 """
+import configparser
 import fcntl
+import fnmatch
 import glob
+import hashlib
 import json
 import os
 import re
@@ -24,13 +48,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
 # run from a zellij plugin or a hook the PATH can be bare
 os.environ["PATH"] = os.pathsep.join(
     [os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin", os.path.join(HOME, ".local/bin")])
-STATE = os.path.join(HOME, ".local/state/zellij-claude")
+# ZELLIJ_CLAUDE_STATE, ZELLIJ_CLAUDE_CONFIG and ZELLIJ_CLAUDE_ONLY (session names, comma separated)
+# give a second, separate zellij-claude: the tests run theirs beside the real one
+STATE = os.environ.get("ZELLIJ_CLAUDE_STATE") or os.path.join(HOME, ".local/state/zellij-claude")
+ONLY = [n for n in os.environ.get("ZELLIJ_CLAUDE_ONLY", "").split(",") if n]
 GENS = os.path.join(STATE, "sessions")
 PIDS = os.path.join(STATE, "pids")
 REGISTRY = os.path.join(HOME, ".claude/sessions")
@@ -612,7 +641,7 @@ def plan(leaf, entry):
     args = clean_args(old)
     home = None
     if sid and transcript_exists(sid):
-        args += ["--resume", sid]
+        args = memory_args(args, sid) + ["--resume", sid]
         note = "resume " + sid
         home = transcript_cwd(sid)
     elif entry is None and not sid:
@@ -801,7 +830,7 @@ def live_names():
             fresh = now - os.path.getmtime(os.path.join(d, "session-metadata.kdl")) < 10
         except OSError:
             continue
-        if fresh and server_id(name) is not None:
+        if fresh and server_id(name) is not None and (not ONLY or name in ONLY):
             out.append(name)
     return out
 
@@ -882,6 +911,7 @@ def meta_panes(meta, tab_names_):
         panes[p.get("id")] = {"tab": i, "tab_name": tab_names_[i], "leaf": None,
                               "floating": bool(p.get("is_floating")), "held": bool(p.get("is_held")),
                               "suppressed": bool(p.get("is_suppressed")),
+                              "focused": bool(p.get("is_focused")),
                               "title": p.get("title") or "", "command": p.get("terminal_command")}
     return panes
 
@@ -891,7 +921,10 @@ def meta_state(mtext):
     meta = parse(mtext)
     tabs = sorted(meta_dicts(meta, "tabs"), key=lambda d: d.get("position") or 0)
     names = [d.get("name") for d in tabs]
-    return {"tabs": names, "panes": meta_panes(meta, names)}
+    active = [i for i, d in enumerate(tabs) if d.get("active")]
+    floating = [bool(d.get("are_floating_panes_visible")) for d in tabs]
+    return {"tabs": names, "panes": meta_panes(meta, names), "active": active[0] if active else 0,
+            "floating_shown": floating}
 
 
 def leaf_pane_ids(view):
@@ -916,7 +949,7 @@ def launch_for(cmd, args, entry, cwd):
         a = clean_args(args) if base == "claude" else []
         command = cmd if base == "claude" else "claude"
         if sid and transcript_exists(sid):
-            return {"command": command, "args": a + ["--resume", sid], "sid": sid,
+            return {"command": command, "args": memory_args(a, sid) + ["--resume", sid], "sid": sid,
                     "cwd": transcript_cwd(sid) or cwd}
         return {"command": command, "args": a, "cwd": cwd}
     if base is None or base in SHELLS:
@@ -990,6 +1023,8 @@ def closed_path(name):
 
 
 def push_closed(name, recs):
+    recs = [r for r in recs if not (r["kind"] == "pane" and os.path.basename(r.get("command") or "")
+                                    == "zellij-claude" and "menu-ui" in r.get("args", []))]
     if not recs:
         return
     stack = (read_json(closed_path(name)) or []) + recs
@@ -1336,9 +1371,23 @@ def watch():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return
+    lock.truncate(0)
+    lock.write("%d\n" % os.getpid())
+    lock.flush()
     log("watch: started (pid %d)" % os.getpid())
     state, idle, errors = {}, time.time(), {}
+    me = os.path.abspath(__file__)
+    version = os.path.getmtime(me)
+    threading.Thread(target=ui_loop, args=(state,), daemon=True).start()
     while True:
+        try:
+            changed = os.path.getmtime(me) != version
+        except OSError:
+            changed = False  # mid-install: look again next round
+        if changed:  # a new version was installed: run it
+            log("watch: zellij-claude changed on disk, starting the new one")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            os.execv(sys.executable, [sys.executable, me, "watch"])
         names = live_names()
         if names:
             idle = time.time()
@@ -1424,16 +1473,1598 @@ def list_closed(name=None):
             print("%s  %-10s %s" % (when, os.path.basename(path)[:-5], what))
 
 
+# ---------------------------------------------------------------- configuration
+
+CONFIG = os.environ.get("ZELLIJ_CLAUDE_CONFIG") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "zellij-claude", "config.ini")
+_CONF = {"mtime": None, "data": None}
+
+
+def config():
+    """~/.config/zellij-claude/config.ini (see config.example.ini), read again when it changes."""
+    try:
+        mtime = os.path.getmtime(CONFIG)
+    except OSError:
+        mtime = 0
+    if _CONF["data"] is not None and _CONF["mtime"] == mtime:
+        return _CONF["data"]
+    cp = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=False)
+    cp.optionxform = str
+    if mtime:
+        try:
+            cp.read(CONFIG)
+        except (configparser.Error, OSError) as e:
+            log("config: %s" % e)
+
+    def get(section, key, default):
+        return cp.get(section, key, fallback=default).strip() if cp.has_section(section) else default
+
+    def seconds(section, key, default):
+        try:
+            return max(10, int(get(section, key, str(default))))
+        except ValueError:
+            return default
+
+    def items(section):
+        return [(k, v.strip()) for k, v in cp.items(section)] if cp.has_section(section) else []
+
+    data = {"icons": "plain" if get("ui", "icons", "nerd") in ("plain", "none", "ascii") else "nerd",
+            "update": get("git", "update", "off"),
+            "fetch": get("git", "fetch", "on") != "off",
+            "fetch_every": seconds("git", "fetch_every", 300),
+            "pr_every": seconds("git", "pr_every", 120),
+            "remotes": items("remotes"),
+            "memory_sync": items("memory.sync")}
+    _CONF.update(mtime=mtime, data=data)
+    return data
+
+
+def remote_rule(key):
+    """What may be done for a repository: the first [remotes] line whose pattern matches its
+    remote, written host/owner/repo with the host as the remote URL has it (an ssh alias stays an
+    alias, so two GitHub identities can be told apart)."""
+    conf = config()
+    rule = {"pr": "gh", "fetch": conf["fetch"], "update": conf["update"]}
+    for pattern, words in conf["remotes"]:
+        if fnmatch.fnmatchcase((key or "").lower(), pattern.lower()):
+            for word in words.split():
+                k, _, v = word.partition("=")
+                if k == "pr":
+                    rule["pr"] = v
+                elif k == "fetch":
+                    rule["fetch"] = v != "off"
+                elif k == "update":
+                    rule["update"] = v
+            break
+    if rule["pr"] in ("off", "no", "none", ""):
+        rule["pr"] = None
+    if rule["update"] not in ("auto", "rebase", "merge"):
+        rule["update"] = "off"
+    return rule
+
+
+# ---------------------------------------------------------------- git
+
+GIT_STATE = os.path.join(STATE, "git")
+GIT_PREFS = os.path.join(GIT_STATE, "prefs.json")
+POKE = os.path.join(STATE, "poke")
+# background reads never prompt and never take the index lock, so they cannot get in the way of
+# the git commands the user or Claude runs in the same repository
+GIT_ENV = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C",
+               GIT_EDITOR="true", GIT_SEQUENCE_EDITOR="true", GIT_MERGE_AUTOEDIT="no")
+OPS = (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
+       ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect"))
+QUIET = 15            # seconds a branch must have stood still before it is updated by itself
+GIT = {}              # work tree -> its record (the watcher's memory)
+_REPO, _HOSTS, _FETCHED = {}, {}, {}
+
+
+def git(top, *args, timeout=15, env=None):
+    """Runs git in a directory: (return code, stdout, stderr)."""
+    try:
+        p = subprocess.run(["git", "-C", top] + list(args), capture_output=True, text=True,
+                           timeout=timeout, env=env or GIT_ENV, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out after %d s" % timeout
+    except OSError as e:
+        return 127, "", str(e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def repo_of(path):
+    """The work tree a directory belongs to, as (top, git dir, common git dir), or None."""
+    now = time.time()
+    hit = _REPO.get(path)
+    if hit and now - hit[0] < 30:
+        return hit[1]
+    res = None
+    if path and os.path.isdir(path):
+        rc, out, _ = git(path, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                         "--git-dir", "--git-common-dir")
+        lines = out.splitlines()
+        if rc == 0 and len(lines) == 3:
+            res = tuple(lines)
+    _REPO[path] = (now, res)
+    return res
+
+
+def parse_remote(url):
+    """(host, owner/repo) of a remote URL, the host as written; None for a local path."""
+    m = re.match(r"^(?:[\w.+-]+://)?(?:[^@/]+@)?([^:/]+)(?::\d+)?[:/](.+?)(?:\.git)?/?$", url or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def real_host(host):
+    """The host name behind what a remote URL says: `ssh -G` resolves an alias from ~/.ssh/config."""
+    if host not in _HOSTS:
+        name = host
+        try:
+            out = subprocess.run(["ssh", "-G", host], capture_output=True, text=True, timeout=5,
+                                 stdin=subprocess.DEVNULL).stdout
+            m = re.search(r"^hostname (\S+)$", out, re.M)
+            if m:
+                name = m.group(1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        _HOSTS[host] = name
+    return _HOSTS[host]
+
+
+def default_branch(top):
+    """The branch work is kept up to date with: origin's default, else a local main or master.
+    Returns (ref, short name)."""
+    rc, out, _ = git(top, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    if rc == 0 and "/" in out:
+        return out.strip(), out.strip().split("/", 1)[1]
+    for name in ("main", "master", "develop", "trunk"):
+        for ref in ("origin/" + name, name):
+            if git(top, "rev-parse", "--verify", "--quiet", ref + "^{commit}")[0] == 0:
+                return ref, name
+    return None, None
+
+
+def git_status(top, gitdir):
+    rc, out, _ = git(top, "status", "--porcelain=v2", "--branch")
+    if rc != 0:
+        return None
+    s = {"oid": None, "branch": None, "upstream": None, "up_ahead": 0, "up_behind": 0,
+         "staged": 0, "changed": 0, "untracked": 0, "conflicted": 0}
+    for line in out.splitlines():
+        if line.startswith("# branch.oid "):
+            s["oid"] = None if "(initial)" in line else line.split()[2]
+        elif line.startswith("# branch.head "):
+            head = line[len("# branch.head "):]
+            s["branch"] = None if head == "(detached)" else head
+        elif line.startswith("# branch.upstream "):
+            s["upstream"] = line[len("# branch.upstream "):]
+        elif line.startswith("# branch.ab "):
+            ahead, behind = line.split()[2:4]
+            s["up_ahead"], s["up_behind"] = int(ahead), -int(behind)
+        elif line[:2] in ("1 ", "2 "):
+            s["staged"] += line[2] != "."
+            s["changed"] += line[3] != "."
+        elif line.startswith("u "):
+            s["conflicted"] += 1
+        elif line.startswith("? "):
+            s["untracked"] += 1
+    s["op"] = next((name for marker, name in OPS if os.path.exists(os.path.join(gitdir, marker))), None)
+    return s
+
+
+def against_base(top, head, base):
+    """How HEAD stands against the base branch: commits ahead and behind, and whether bringing
+    the base in would conflict. `git merge-tree --write-tree` (git 2.38) answers that without
+    touching the work tree; with an older git the answer stays unknown and nothing is updated."""
+    rc, out, _ = git(top, "rev-parse", "--verify", "--quiet", base + "^{commit}")
+    if rc != 0:
+        return None
+    base_oid = out.strip()
+    rc, out, _ = git(top, "rev-list", "--left-right", "--count", "%s...%s" % (base_oid, head))
+    counts = out.split()
+    behind, ahead = (int(counts[0]), int(counts[1])) if rc == 0 and len(counts) == 2 else (0, 0)
+    merge, files = None, []
+    if behind and ahead:
+        rc, out, _ = git(top, "merge-tree", "--write-tree", "--name-only", "--no-messages", head, base_oid)
+        if rc == 0:
+            merge = "clean"
+        elif rc == 1:
+            merge, files = "conflict", [l for l in out.splitlines()[1:] if l.strip()][:20]
+    elif behind:
+        merge = "clean"  # a fast-forward
+    return {"base_oid": base_oid, "ahead": ahead, "behind": behind, "merge": merge, "files": files}
+
+
+def git_prefs():
+    return read_json(GIT_PREFS) or {}
+
+
+def set_git_pref(top, key, value):
+    prefs = git_prefs()
+    prefs.setdefault(top, {})[key] = value
+    write_json(GIT_PREFS, prefs)
+    poke()
+
+
+def poke():
+    """Tells the watcher to look again now (after something was done by hand)."""
+    os.makedirs(STATE, exist_ok=True)
+    with open(POKE, "w") as f:
+        f.write(str(time.time()))
+
+
+def rule_for(info):
+    """The remote's rule with the repository's own choices (made in the menu) on top."""
+    rule = remote_rule(info.get("remote"))
+    pref = git_prefs().get(info["top"], {})
+    if pref.get("update") in ("off", "auto", "rebase", "merge"):
+        rule["update"] = pref["update"]
+    return rule
+
+
+def refresh_git(top, gitdir, common):
+    """Brings a work tree's record up to date with the local repository (no network)."""
+    now = time.time()
+    info = GIT.get(top)
+    if info is None:
+        info = GIT[top] = {"top": top, "gitdir": gitdir, "common": common, "name": os.path.basename(top),
+                           "pr": None, "pr_at": 0, "pr_error": None, "pr_for": None, "moved": now,
+                           "update": None, "update_error": None, "tried": None, "known_at": 0,
+                           "fetch_error": None, "busy": set()}
+    t0 = time.time()
+    s = git_status(top, gitdir)
+    if s is None:
+        info["gone"] = True
+        return info
+    info.pop("gone", None)
+    if s["oid"] != info.get("oid") or s["branch"] != info.get("branch"):
+        info["moved"] = now
+        if s["branch"] != info.get("branch"):
+            info["pr"], info["pr_at"], info["pr_error"] = None, 0, None
+        else:  # new commits (or a push is about to follow): look at the pull request again soon
+            info["pr_at"] = min(info["pr_at"], now - config()["pr_every"] + 20)
+    info.update(s)
+    if now - info["known_at"] > 600:  # the remote and the default branch change rarely
+        rc, out, _ = git(top, "remote", "get-url", "origin")
+        remote = parse_remote(out.strip()) if rc == 0 else None
+        info["host"], info["slug"] = remote if remote else (None, None)
+        info["remote"] = "%s/%s" % remote if remote else ""
+        info["default_ref"], info["default"] = default_branch(top)
+        info["known_at"] = now
+    info["is_default"] = bool(info["branch"]) and info["branch"] == info["default"]
+    # a branch follows its pull request's base when it has one, else the default branch;
+    # the default branch itself follows its upstream
+    base, base_name = info["default_ref"], info["default"]
+    pr = info.get("pr") or {}
+    if pr.get("state") in ("open", "draft") and pr.get("base") and pr["base"] != info["default"] \
+            and git(top, "rev-parse", "--verify", "--quiet", "origin/%s^{commit}" % pr["base"])[0] == 0:
+        base, base_name = "origin/" + pr["base"], pr["base"]
+    if info["is_default"] and info["upstream"]:
+        base = info["upstream"]
+    info["base"], info["base_name"] = base, base_name
+    vs = against_base(top, info["oid"], base) if base and info["oid"] else None
+    if vs is None:
+        vs = {"base_oid": None, "ahead": 0, "behind": 0, "merge": None, "files": []}
+    info.update(vs)
+    info["status_at"] = time.time()
+    info["cost"] = info["status_at"] - t0
+    return info
+
+
+def git_fetch(info):
+    """`git fetch origin`, without prompts: a missing key or password fails instead of asking."""
+    top = info["top"]
+    env = dict(GIT_ENV)
+    ssh = os.environ.get("GIT_SSH_COMMAND") or git(top, "config", "core.sshCommand")[1].strip() or "ssh"
+    env["GIT_SSH_COMMAND"] = ssh + " -o BatchMode=yes -o ConnectTimeout=10"
+    rc, _, err = git(top, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet",
+                     "origin", timeout=90, env=env)
+    _FETCHED[info["common"]] = time.time()
+    error = None if rc == 0 else (err.strip().splitlines() or ["git fetch failed"])[-1][:200]
+    if error != info.get("fetch_error"):
+        log("git %s: fetch %s" % (top, "works again" if error is None else "failed: " + error))
+    info["fetch_error"] = error
+    info["status_at"] = 0
+    return error
+
+
+FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}
+PR_FIELDS = ("number,state,isDraft,mergeable,mergeStateStatus,url,title,baseRefName,headRefOid,"
+             "reviewDecision,statusCheckRollup,updatedAt")
+
+
+def checks_of(rollup):
+    """pass, fail, pending or '' for a pull request's checks."""
+    states = [(c.get("conclusion") or c.get("state") or c.get("status") or "").upper() for c in rollup]
+    done = [(c.get("status") or "COMPLETED").upper() == "COMPLETED" for c in rollup]
+    if any(s in FAILED for s in states):
+        return "fail"
+    if not all(done) or any(s in ("PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS") for s in states):
+        return "pending"
+    return "pass" if states else ""
+
+
+def find_pr(cli, host, slug, branch):
+    """The pull request of a branch through the GitHub CLI: the open one, else the latest.
+    Returns (record, error); the record is {} when the branch has none."""
+    repo = slug if host == "github.com" else "%s/%s" % (host, slug)
+    try:
+        p = subprocess.run(shlex.split(cli) + ["pr", "list", "--repo", repo, "--head", branch, "--state",
+                                               "all", "--limit", "10", "--json", PR_FIELDS],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        return None, str(e)[:200]
+    if p.returncode != 0:
+        return None, (p.stderr.strip().splitlines() or ["the GitHub CLI failed"])[-1][:200]
+    try:
+        found = json.loads(p.stdout or "[]")
+    except ValueError:
+        return None, "unreadable answer from the GitHub CLI"
+    if not found:
+        return {}, None
+    found.sort(key=lambda r: (r.get("state") == "OPEN", r.get("updatedAt") or ""), reverse=True)
+    r = found[0]
+    state = (r.get("state") or "").lower()
+    return {"number": r.get("number"), "state": "draft" if state == "open" and r.get("isDraft") else state,
+            "url": r.get("url"), "title": r.get("title") or "", "base": r.get("baseRefName"),
+            "head_oid": r.get("headRefOid"),
+            "mergeable": {"MERGEABLE": "ok", "CONFLICTING": "conflict"}.get(r.get("mergeable"), ""),
+            "merge_state": (r.get("mergeStateStatus") or "").lower(),
+            "review": {"APPROVED": "approved", "CHANGES_REQUESTED": "changes",
+                       "REVIEW_REQUIRED": "required"}.get(r.get("reviewDecision"), ""),
+            "checks": checks_of(r.get("statusCheckRollup") or [])}, None
+
+
+def look_up_pr(info, cli):
+    branch = info["branch"]
+    pr, error = find_pr(cli, real_host(info["host"]), info["slug"], branch)
+    if branch != info.get("branch"):
+        return  # the branch changed while we asked
+    if error != info.get("pr_error"):
+        log("git %s: pull request lookup %s" % (info["top"], "works again" if error is None else "failed: " + error))
+    info["pr_error"] = error
+    if pr is not None:
+        # a merged or closed one only counts while the branch still is what was merged
+        if pr and pr["state"] in ("merged", "closed") and pr.get("head_oid") != info.get("oid"):
+            pr = {}
+        info["pr"], info["pr_for"] = pr, branch
+        info["status_at"] = 0  # its base may differ from the default branch
+    info["pr_at"] = time.time() + (600 if error else 0)  # an error is asked again later
+
+
+def update_plan(info, wanted):
+    """What bringing the base branch in would be: (how, None) with how in ff, rebase, merge;
+    or (None, why not). Nothing is ever done to a work tree with uncommitted changes."""
+    if info.get("gone") or not info.get("oid"):
+        return None, "no commits yet"
+    if info["branch"] is None:
+        return None, "detached HEAD"
+    if info["op"]:
+        return None, "a %s is in progress" % info["op"]
+    if not info["base"]:
+        return None, "no base branch found"
+    if not info["behind"]:
+        return None, "up to date with %s" % info["base_name"]
+    if info["staged"] or info["changed"] or info["conflicted"]:
+        return None, "uncommitted changes"
+    if info["merge"] == "conflict":
+        return None, "conflicts with %s" % info["base_name"]
+    if info["merge"] is None:
+        return None, "cannot tell whether it would conflict (git 2.38 or newer needed)"
+    if info["ahead"] == 0:
+        return "ff", None
+    if info["is_default"]:
+        return None, "%s has local commits" % info["branch"]
+    if wanted in ("rebase", "merge"):
+        return wanted, None
+    # auto: rebase what was never pushed, merge into what is already on the remote
+    return ("merge" if info["upstream"] else "rebase"), None
+
+
+def tree_lock(top):
+    os.makedirs(os.path.join(GIT_STATE, "locks"), exist_ok=True)
+    f = open(os.path.join(GIT_STATE, "locks", hashlib.sha1(top.encode()).hexdigest()[:16]), "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def run_update(info, how):
+    """Fast-forwards, rebases or merges the base branch into the checked-out branch. The old tip
+    is kept in refs/zellij-claude/backup/<branch>; a failed attempt is aborted, leaving the
+    branch as it was. Returns (done, text)."""
+    top, branch, before, base_oid = info["top"], info["branch"], info["oid"], info["base_oid"]
+    lock = tree_lock(top)
+    if lock is None:
+        return False, "another update is running"
+    try:
+        fresh = git_status(top, info["gitdir"])
+        if fresh is None or fresh["oid"] != before or fresh["branch"] != branch or fresh["op"] \
+                or fresh["staged"] or fresh["changed"] or fresh["conflicted"]:
+            return False, "the work tree changed meanwhile"
+        env = dict(GIT_ENV)
+        del env["GIT_OPTIONAL_LOCKS"]
+        git(top, "update-ref", "refs/zellij-claude/backup/" + branch, before, env=env)
+        if how == "ff":
+            cmd, abort = ["merge", "--ff-only", "--quiet", base_oid], None
+        elif how == "rebase":
+            cmd, abort = ["-c", "rebase.autoStash=false", "rebase", "--quiet", base_oid], ["rebase", "--abort"]
+        else:
+            cmd = ["merge", "--quiet", "--no-edit", "-m",
+                   "Merge %s into %s" % (info["base"], branch), base_oid]
+            abort = ["merge", "--abort"]
+        rc, out, err = git(top, *cmd, timeout=180, env=env)
+        after = git(top, "rev-parse", "HEAD")[1].strip()
+        if rc != 0:
+            if abort:
+                git(top, *abort, timeout=60, env=env)
+            left = git_status(top, info["gitdir"])
+            why = (err.strip().splitlines() or out.strip().splitlines() or ["git failed"])[-1][:200]
+            if left is None or left["oid"] != before or left["op"]:
+                log("git %s: %s of %s FAILED and could not be undone (%s); look at `git status`"
+                    % (top, how, branch, why))
+                return False, "%s failed and could not be undone: %s" % (how, why)
+            return False, "%s failed, the branch is as it was: %s" % (how, why)
+        info["update"] = {"at": time.time(), "how": how, "n": info["behind"], "from": before,
+                          "to": after, "base": info["base_name"], "branch": branch}
+        write_json(os.path.join(GIT_STATE, "updates", hashlib.sha1(top.encode()).hexdigest()[:16] + ".json"),
+                   info["update"])
+        text = {"ff": "fast-forwarded to", "rebase": "rebased onto", "merge": "merged"}[how]
+        log("git %s: %s %s %s (%d new commits, %s -> %s)"
+            % (top, branch, text, info["base"], info["behind"], before[:9], after[:9]))
+        return True, "%s %s %s (%d new commits)" % (branch, text, info["base_name"], info["behind"])
+    finally:
+        lock.close()
+
+
+def last_update(top):
+    return read_json(os.path.join(GIT_STATE, "updates", hashlib.sha1(top.encode()).hexdigest()[:16] + ".json"))
+
+
+def undo_update(top):
+    """Puts the branch back where it was before the last update, if nothing happened since."""
+    repo = repo_of(top)
+    up = last_update(top)
+    if not repo or not up:
+        return False, "nothing to undo"
+    s = git_status(repo[0], repo[1])
+    if s is None or s["branch"] != up["branch"] or s["oid"] != up["to"]:
+        return False, "the branch moved on since the update"
+    if s["staged"] or s["changed"] or s["conflicted"] or s["op"]:
+        return False, "uncommitted changes"
+    env = dict(GIT_ENV)
+    del env["GIT_OPTIONAL_LOCKS"]
+    rc, _, err = git(repo[0], "reset", "--hard", "--quiet", up["from"], env=env)
+    if rc != 0:
+        return False, (err.strip().splitlines() or ["git reset failed"])[-1][:200]
+    os.remove(os.path.join(GIT_STATE, "updates", hashlib.sha1(top.encode()).hexdigest()[:16] + ".json"))
+    log("git %s: update of %s undone (%s -> %s)" % (top, up["branch"], up["to"][:9], up["from"][:9]))
+    poke()
+    return True, "%s is back at %s" % (up["branch"], up["from"][:9])
+
+
+# ---------------------------------------------------------------- Claude sessions: state, notes
+
+CLAUDE_STATE = os.path.join(STATE, "claude")
+NOTES = os.path.join(STATE, "notes")
+_TRANSCRIPTS = {}
+
+
+def transcript_path(sid):
+    if sid not in _TRANSCRIPTS:
+        found = glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl"))
+        if not found:
+            return None
+        _TRANSCRIPTS[sid] = found[0]
+    return _TRANSCRIPTS[sid]
+
+
+def claude_state(sid, pid=None):
+    """(state, since) of a Claude session: busy while a turn runs, ask while it waits for an
+    answer, idle otherwise; `since` is when it got there. Claude Code keeps this itself in
+    ~/.claude/sessions/<pid>.json; the hooks add the waiting state and stand in for older
+    versions, and a session unknown to both is judged by its transcript."""
+    hooked = read_json(os.path.join(CLAUDE_STATE, sid + ".json")) or {}
+    try:
+        written = os.path.getmtime(hooked.get("transcript") or transcript_path(sid) or "")
+    except OSError:
+        written = 0
+    asked = hooked.get("at", 0) if hooked.get("state") == "ask" else 0
+    reg = read_json(os.path.join(REGISTRY, "%s.json" % pid)) if pid else None
+    if reg and reg.get("sessionId") == sid and reg.get("status"):
+        since = (reg.get("statusUpdatedAt") or 0) / 1000.0
+        if reg["status"] == "idle":
+            return "idle", since
+        if asked >= since - 1 and written <= asked + 3:
+            return "ask", asked
+        return "busy", since
+    state, at = hooked.get("state"), hooked.get("at", 0)
+    if state == "ask" and written > at + 3:
+        state = "busy"  # the question was answered and the turn goes on
+    if state is None:
+        state, at = ("busy", written) if time.time() - written < 30 else ("idle", 0)
+    if state == "idle":
+        at = hooked.get("stopped", at)
+    return state, at
+
+
+def note_claude(event, data):
+    """Hook events as a session's state (see claude_state)."""
+    sid = data.get("session_id")
+    if not sid:
+        return
+    path = os.path.join(CLAUDE_STATE, sid + ".json")
+    if event == "SessionEnd":
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    rec, now = read_json(path) or {}, time.time()
+    if event == "UserPromptSubmit":
+        state = "busy"
+    elif event == "Stop":
+        state, rec["stopped"] = "idle", now
+    elif event == "SessionStart":
+        state = rec.get("state", "idle") if data.get("source") == "compact" else "idle"
+    elif event == "Notification" and data.get("notification_type") in (
+            "permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"):
+        state = "ask"
+    else:
+        return
+    rec.update(state=state, at=now, transcript=data.get("transcript_path"), cwd=data.get("cwd"))
+    write_json(path, rec)
+
+
+def add_note(sid, text):
+    """Something a Claude session should know; its next prompt carries it (UserPromptSubmit hook)."""
+    path = os.path.join(NOTES, sid + ".json")
+    notes = read_json(path) or []
+    notes.append({"at": time.time(), "text": text})
+    write_json(path, notes[-8:])
+
+
+def take_notes(sid):
+    path = os.path.join(NOTES, sid + ".json")
+    notes = read_json(path) or []
+    if notes:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return [n["text"] for n in notes if time.time() - n.get("at", 0) < 86400]
+
+
+# ---------------------------------------------------------------- Claude sessions: memory
+
+MEMORY = os.path.join(STATE, "memory")
+MEM_SESSIONS = os.path.join(MEMORY, "sessions")
+# exists while some session has its memory switched off or moved: the PreToolUse hook is a shell
+# test for this file, so sessions pay nothing while every memory is simply on
+RESTRICTED = os.path.join(MEMORY, "restricted")
+# Passed as `claude --settings <file>` when zellij-claude starts a session whose memory is not
+# Claude Code's own: a file rather than inline JSON, so the argument has no spaces or quotes
+MEM_OFF_SETTINGS = os.path.join(MEMORY, "claude-memory-off.json")
+BUILT_IN = "auto-memory"
+MEMORY_LIKE = re.compile(r"mem|recall|remember|knowledge|brain|graphiti|zep\b|letta|obsidian|notes", re.I)
+MEMORY_PATH = re.compile(r"/\.claude/projects/[^/\s\"']+/memory(?:[/\s\"']|$)")
+FILE_TOOLS = {"Read": "file_path", "Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
+              "NotebookEdit": "notebook_path", "Glob": "path", "Grep": "path"}
+
+
+def memory_pref(sid):
+    """A Claude session's memory choices; without a record everything is on and built in."""
+    rec = read_json(os.path.join(MEM_SESSIONS, sid + ".json")) or {}
+    return {"on": rec.get("on", True), "sync": rec.get("sync", True),
+            "provider": rec.get("provider", BUILT_IN)}
+
+
+def memory_args(args, sid):
+    """Claude's arguments with the session's memory choice: Claude Code's own memory is off
+    (`autoMemoryEnabled: false`) when the session's memory is off or lives somewhere else."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == "--settings" and args[i + 1:i + 2] == [MEM_OFF_SETTINGS]:
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    pref = memory_pref(sid)
+    if not pref["on"] or pref["provider"] != BUILT_IN:
+        write_json(MEM_OFF_SETTINGS, {"autoMemoryEnabled": False})
+        out += ["--settings", MEM_OFF_SETTINGS]
+    return out
+
+
+def set_memory_pref(sid, **changes):
+    pref = memory_pref(sid)
+    pref.update(changes)
+    write_json(os.path.join(MEM_SESSIONS, sid + ".json"), dict(pref, at=time.time()))
+    restricted = False
+    for path in glob.glob(os.path.join(MEM_SESSIONS, "*.json")):
+        rec = read_json(path) or {}
+        if time.time() - rec.get("at", 0) > 90 * 86400:
+            os.remove(path)
+        elif not rec.get("on", True) or rec.get("provider", BUILT_IN) != BUILT_IN:
+            restricted = True
+    if restricted:
+        open(RESTRICTED, "a").close()
+    elif os.path.exists(RESTRICTED):
+        os.remove(RESTRICTED)
+    poke()
+    return pref
+
+
+def custom_memory_dir():
+    custom = (read_json(os.path.join(HOME, ".claude/settings.json")) or {}).get("autoMemoryDirectory")
+    return os.path.expanduser(custom) if custom else None
+
+
+def memory_dir(cwd):
+    """Where Claude Code keeps the auto memory of a session working in `cwd`: one directory per
+    repository (work trees and subdirectories share it), or per directory outside git."""
+    custom = custom_memory_dir()
+    if custom:
+        return custom
+    root, repo = cwd, repo_of(cwd)
+    if repo:
+        root = os.path.dirname(repo[2]) if os.path.basename(repo[2]) == ".git" else repo[0]
+    return os.path.join(PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", root), "memory")
+
+
+def memory_providers(cwd):
+    """What a Claude session in `cwd` can keep its memory in: Claude Code's own memory files, and
+    whatever it is connected to (MCP servers of every scope, enabled plugins). `likely` marks the
+    ones whose name says memory."""
+    out = [{"id": BUILT_IN, "name": "Claude Code auto memory", "kind": "built in", "likely": True}]
+    servers = {}
+    cj = read_json(os.path.join(HOME, ".claude.json")) or {}
+    for name in cj.get("mcpServers") or {}:
+        servers[name] = "MCP server (user)"
+    projects, d = cj.get("projects") or {}, cwd
+    while d and d != os.path.dirname(d):
+        for name in (projects.get(d) or {}).get("mcpServers") or {}:
+            servers.setdefault(name, "MCP server (this project)")
+        d = os.path.dirname(d)
+    repo = repo_of(cwd)
+    for name in (read_json(os.path.join(repo[0] if repo else cwd, ".mcp.json")) or {}).get("mcpServers") or {}:
+        servers.setdefault(name, "MCP server (.mcp.json)")
+    for name, kind in servers.items():
+        out.append({"id": "mcp:" + name, "name": name, "kind": kind, "likely": bool(MEMORY_LIKE.search(name))})
+    settings = read_json(os.path.join(HOME, ".claude/settings.json")) or {}
+    for key, on in (settings.get("enabledPlugins") or {}).items():
+        if on:
+            name = key.split("@")[0]
+            out.append({"id": "plugin:" + name, "name": name, "kind": "plugin",
+                        "likely": bool(MEMORY_LIKE.search(name))})
+    return sorted(out, key=lambda p: (p["id"] != BUILT_IN, not p["likely"], p["name"].lower()))
+
+
+def provider_tools(provider):
+    """The tool-name prefixes that belong to a provider id."""
+    kind, _, name = provider.partition(":")
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", name)
+    if kind == "mcp":
+        return ("mcp__%s__" % safe,)
+    if kind == "plugin":
+        return ("mcp__plugin_%s_" % safe,)
+    return ()
+
+
+def memory_verdict(data):
+    """For a PreToolUse event: None to let the tool run, or why this session may not use it.
+    Memory off: Claude Code's memory files, the chosen provider and anything that looks like a
+    memory server are closed. Memory in another provider: only the memory files are closed."""
+    rec = read_json(os.path.join(MEM_SESSIONS, (data.get("session_id") or "-") + ".json"))
+    if not rec:
+        return None
+    on, provider = rec.get("on", True), rec.get("provider", BUILT_IN)
+    if on and provider == BUILT_IN:
+        return None
+    tool, inp = data.get("tool_name") or "", data.get("tool_input") or {}
+    off = "Memory is switched off for this session (the user did that in zellij-claude). " \
+          "Nothing is read from memory or saved to it here; the work goes on without it."
+    if tool.startswith("mcp__"):
+        if on:
+            return None
+        server = tool.split("__")[1] if tool.count("__") >= 2 else ""
+        mine = any(tool.startswith(p) for p in provider_tools(provider))
+        return off if mine or MEMORY_LIKE.search(server) else None
+    custom = custom_memory_dir()
+
+    def is_memory(text):
+        return bool(text) and (MEMORY_PATH.search(text) is not None or bool(custom and custom in text))
+
+    target = inp.get(FILE_TOOLS[tool]) if tool in FILE_TOOLS else inp.get("command") if tool == "Bash" else None
+    if not is_memory(os.path.expanduser(target) if isinstance(target, str) else None):
+        return None
+    if on:
+        return "This session keeps its memory in %s (chosen in zellij-claude), not in Claude Code's " \
+               "memory files; those are left alone here." % provider.partition(":")[2]
+    return off
+
+
+def memory_context(sid):
+    """What a session is told at its start when its memory is not simply on."""
+    pref = memory_pref(sid)
+    if pref["on"] and pref["provider"] == BUILT_IN:
+        return None
+    if not pref["on"]:
+        return "Memory is switched off for this session (the user did that in zellij-claude): " \
+               "memory files and memory tools are neither read nor written in this session."
+    return "This session keeps its memory in %s (chosen in zellij-claude); Claude Code's own " \
+           "memory files are not used in this session." % pref["provider"].partition(":")[2]
+
+
+def memory_sync_method(mdir):
+    """How a memory directory reaches its git remote: ("command", shell command) from the
+    [memory.sync] section of the config, ("git", dir) when the directory is its own repository
+    with a remote, else None."""
+    for pattern, command in config()["memory_sync"]:
+        if fnmatch.fnmatchcase(mdir, os.path.expanduser(pattern)):
+            return "command", command
+    if os.path.isdir(os.path.join(mdir, ".git")) and git(mdir, "remote")[1].strip():
+        return "git", mdir
+    return None
+
+
+def memory_stamp(mdir):
+    """The newest change in a memory directory."""
+    newest = 0
+    for root, dirs, files in os.walk(mdir):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for f in files:
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(root, f)))
+            except OSError:
+                pass
+    return newest
+
+
+def synced_path(mdir):
+    return os.path.join(MEMORY, "synced", hashlib.sha1(mdir.encode()).hexdigest()[:16] + ".json")
+
+
+def sync_memory(mdir, sid="", force=False):
+    """Sends a memory directory to its git remote if it changed since the last time."""
+    method = memory_sync_method(mdir)
+    if method is None:
+        return False, "no git remote set up for this memory (see `zellij-claude memory remote`)"
+    stamp = memory_stamp(mdir)
+    last = read_json(synced_path(mdir)) or {}
+    if not force and last.get("ok") and last.get("stamp", 0) >= stamp:
+        return True, "nothing new"
+    if method[0] == "command":
+        try:
+            p = subprocess.run(method[1], shell=True, capture_output=True, text=True, timeout=180,
+                               stdin=subprocess.DEVNULL,
+                               env=dict(os.environ, ZC_MEMORY_DIR=mdir, ZC_SESSION_ID=sid))
+            ok = p.returncode == 0
+            text = ((p.stdout + p.stderr).strip().splitlines() or ["done" if ok else "failed"])[-1][:200]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            ok, text = False, str(e)[:200]
+    else:
+        env = dict(GIT_ENV)
+        del env["GIT_OPTIONAL_LOCKS"]
+        git(mdir, "add", "-A", env=env)
+        if git(mdir, "diff", "--cached", "--quiet", env=env)[0] != 0:
+            git(mdir, "commit", "--quiet", "-m", "memory: %s" % time.strftime("%Y-%m-%d %H:%M"), env=env)
+        has_upstream = git(mdir, "rev-parse", "--abbrev-ref", "@{u}", env=env)[0] == 0
+        if has_upstream:
+            git(mdir, "pull", "--rebase", "--quiet", timeout=90, env=env)
+        rc, _, err = git(mdir, "push", "--quiet", *([] if has_upstream else ["-u", "origin", "HEAD"]),
+                         timeout=90, env=env)
+        ok, text = rc == 0, "pushed" if rc == 0 else (err.strip().splitlines() or ["push failed"])[-1][:200]
+    write_json(synced_path(mdir), {"at": time.time(), "ok": ok, "text": text, "stamp": stamp})
+    log("memory %s: sync %s (%s)" % (mdir, "done" if ok else "FAILED", text))
+    return ok, text
+
+
+def memory_remote(mdir, url):
+    """Makes a memory directory its own git repository with `url` as its remote."""
+    os.makedirs(mdir, exist_ok=True)
+    env = dict(GIT_ENV)
+    del env["GIT_OPTIONAL_LOCKS"]
+    if not os.path.isdir(os.path.join(mdir, ".git")):
+        git(mdir, "init", "--quiet", "-b", "main", env=env)
+    if git(mdir, "remote", "get-url", "origin", env=env)[0] == 0:
+        git(mdir, "remote", "set-url", "origin", url, env=env)
+    else:
+        git(mdir, "remote", "add", "origin", url, env=env)
+    return sync_memory(mdir, force=True)
+
+
+# ---------------------------------------------------------------- what the bars show
+
+UI_STATE = os.path.join(STATE, "ui")
+TREES = os.path.join(GIT_STATE, "trees")
+GLYPHS = {
+    "nerd": {"branch": " ", "pr": " ", "merged": " ", "warn": "", "ok": "",
+             "fail": "", "wait": "", "memory": "", "ask": "", "busy": "",
+             "done": "●"},
+    "plain": {"branch": "", "pr": "PR ", "merged": "PR ", "warn": "!", "ok": "✓", "fail": "✗",
+              "wait": "…", "memory": "", "ask": "?", "busy": "…", "done": "●"},
+}
+SAVED = ("top", "name", "branch", "oid", "upstream", "up_ahead", "up_behind", "staged", "changed",
+         "untracked", "conflicted", "op", "base", "base_name", "base_oid", "ahead", "behind", "merge",
+         "files", "remote", "host", "slug", "default", "is_default", "pr", "pr_error", "fetch_error",
+         "update", "update_error", "status_at")
+
+
+def glyphs():
+    return GLYPHS[config()["icons"]]
+
+
+def span(text, colour="", priority=5, bold=False):
+    s = {"t": text, "c": colour, "p": priority}
+    if bold:
+        s["b"] = True
+    return s
+
+
+def ago(at):
+    secs = max(0, time.time() - at)
+    return "%ds" % secs if secs < 60 else "%dm" % (secs // 60) if secs < 3600 else "%dh" % (secs // 3600)
+
+
+def tree_warning(info):
+    """Why a work tree needs the user: a conflict, a stuck operation, a failed update. Or None."""
+    if info.get("gone"):
+        return None
+    if info["op"]:
+        return "%s in progress" % info["op"]
+    if info["conflicted"]:
+        return "%d conflicted files" % info["conflicted"]
+    if info["merge"] == "conflict":
+        return "conflicts with %s" % info["base_name"]
+    if (info.get("pr") or {}).get("state") in ("open", "draft") and info["pr"]["mergeable"] == "conflict":
+        return "the pull request has conflicts"
+    if info.get("update_error"):
+        return "update failed"
+    return None
+
+
+def tree_spans(info, auto):
+    """The status bar's words for a work tree: branch, how it stands, changes, pull request."""
+    g, out = glyphs(), []
+    if info.get("gone"):
+        return out
+    if info["branch"]:
+        out.append(span(g["branch"] + info["branch"], "blue", 1, True))
+    else:
+        out.append(span("@" + (info["oid"] or "no commits")[:9], "orange", 1, True))
+    if info["op"]:
+        out.append(span(info["op"].upper(), "red", 1, True))
+    if info["conflicted"]:
+        out.append(span("!%d" % info["conflicted"], "red", 1, True))
+    if info["merge"] == "conflict":
+        out.append(span("%s conflicts with %s" % (g["warn"], info["base_name"]), "red", 1, True))
+    elif info["behind"]:
+        out.append(span("↓%d %s" % (info["behind"], info["base_name"]), "orange", 2))
+    if info["upstream"] and not info["is_default"]:
+        if info["up_ahead"]:
+            out.append(span("↑%d" % info["up_ahead"], "green", 4))
+        if info["up_behind"]:
+            out.append(span("↓%d" % info["up_behind"], "cyan", 4))
+    elif info["is_default"] and info["ahead"]:
+        out.append(span("↑%d" % info["ahead"], "green", 4))
+    for key, sign, colour, priority in (("staged", "+", "green", 5), ("changed", "~", "yellow", 5),
+                                        ("untracked", "?", "dim", 6)):
+        if info[key]:
+            out.append(span("%s%d" % (sign, info[key]), colour, priority))
+    pr = info.get("pr") or {}
+    if pr:
+        colour = {"open": "green", "draft": "dim", "merged": "magenta", "closed": "red"}.get(pr["state"], "dim")
+        label = "%s#%s" % (g["merged"] if pr["state"] == "merged" else g["pr"], pr["number"])
+        if pr["state"] != "open":
+            label += " " + pr["state"]
+        out.append(span(label, colour, 1))
+        if pr["state"] in ("open", "draft"):
+            if pr["mergeable"] == "conflict" and info["merge"] != "conflict":
+                out.append(span("%s PR conflicts" % g["warn"], "red", 1, True))
+            checks = {"pass": ("ok", "green"), "fail": ("fail", "red"), "pending": ("wait", "yellow")}.get(pr["checks"])
+            if checks:
+                out.append(span(g[checks[0]], checks[1], 3))
+            if pr["review"] == "approved":
+                out.append(span("approved", "green", 6))
+            elif pr["review"] == "changes":
+                out.append(span("changes requested", "orange", 4))
+    up = info.get("update")
+    if info.get("update_error"):
+        out.append(span("%s update failed" % g["warn"], "red", 2))
+    elif up and up.get("branch") == info["branch"] and time.time() - up["at"] < 600:
+        how = {"ff": "updated", "rebase": "rebased", "merge": "merged"}[up["how"]]
+        out.append(span("%s %s %s ago" % (g["ok"], how, ago(up["at"])), "green", 4))
+    if auto:
+        out.append(span("auto", "dim", 8))
+    return out
+
+
+def memory_module(sid):
+    pref = memory_pref(sid)
+    if not pref["on"]:
+        return {"i": glyphs()["memory"], "t": "memory off", "c": "dim", "p": 2}
+    text = "memory on" if pref["provider"] == BUILT_IN else "memory: " + pref["provider"].partition(":")[2]
+    return {"i": glyphs()["memory"], "t": text, "c": "magenta", "p": 3}
+
+
+def save_tree(info):
+    data = {k: info.get(k) for k in SAVED}
+    data["warning"] = tree_warning(info)
+    data["auto"] = rule_for(info)["update"]
+    path = os.path.join(TREES, hashlib.sha1(info["top"].encode()).hexdigest()[:16] + ".json")
+    if data != info.get("_saved"):
+        write_json(path, data)
+        info["_saved"] = data
+
+
+def saved_tree(top):
+    return read_json(os.path.join(TREES, hashlib.sha1(top.encode()).hexdigest()[:16] + ".json"))
+
+
+def find_top(path):
+    """The work tree of a directory without running git (for the status line of every Claude)."""
+    d = os.path.abspath(path or "")
+    while d and d != os.path.dirname(d):
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        d = os.path.dirname(d)
+    return None
+
+
+def run_job(info, flag, fn, *args):
+    try:
+        fn(*args)
+    except Exception as e:
+        log("git %s: %s error %r" % (info["top"], flag, e))
+    finally:
+        info[flag] = False
+        info["status_at"] = 0
+
+
+def auto_update(info, how, sids):
+    done, text = run_update(info, how)
+    info["update_error"] = None if done else text
+    if not done:
+        log("git %s: no update: %s" % (info["top"], text))
+        return
+    for sid in sids:
+        add_note(sid, "zellij-claude brought this work tree up to date while it had no uncommitted "
+                      "changes: %s. Files on disk can differ from what was read earlier in this "
+                      "conversation. The tip from before is kept in refs/zellij-claude/backup/%s."
+                 % (text, info["branch"]))
+
+
+def keep_tree(name, repo, focused, busy, sids, pool, force=False):
+    """One round for a work tree some pane works in: refresh its record, and start what is due
+    in the background: a fetch, a pull request lookup, an update from the base branch."""
+    now = time.time()
+    top, gitdir, common = repo
+    info = GIT.get(top)
+    every = 2 if focused else 10
+    if force or info is None or now - info.get("status_at", 0) >= max(every, 15 * info.get("cost", 0)):
+        info = refresh_git(top, gitdir, common)
+    if info.get("gone"):
+        return info
+    # the same work tree can have panes in several zellij sessions
+    info.setdefault("by_session", {})[name] = {"busy": busy, "sids": set(sids), "at": now}
+    fresh = [s for s in info["by_session"].values() if now - s["at"] < 30]
+    busy = any(s["busy"] for s in fresh)
+    sids = set().union(*(s["sids"] for s in fresh))
+    conf, rule = config(), rule_for(info)
+    if rule["fetch"] and info["remote"] and not info.get("fetching") \
+            and now - _FETCHED.get(common, 0) >= conf["fetch_every"]:
+        info["fetching"], _FETCHED[common] = True, now
+        pool.submit(run_job, info, "fetching", git_fetch, info)
+    if rule["pr"] and info["slug"] and info["branch"] and not info["is_default"] and not info.get("asking") \
+            and now - info["pr_at"] >= conf["pr_every"] * (1 if focused else 4):
+        info["asking"] = True
+        pool.submit(run_job, info, "asking", look_up_pr, info, rule["pr"])
+    # warn a Claude that works here when its branch starts to conflict with the base
+    conflict = info["merge"] == "conflict"
+    if conflict and not info.get("_conflict"):
+        for sid in sids:
+            add_note(sid, "The branch %s now conflicts with %s (%s). Bringing %s in needs these "
+                          "conflicts resolved by hand." % (info["branch"], info["base"],
+                                                           ", ".join(info["files"][:8]) or "files unknown",
+                                                           info["base_name"]))
+    info["_conflict"] = conflict
+    if rule["update"] != "off" and not info.get("updating"):
+        how, _ = update_plan(info, rule["update"])
+        try:
+            index_quiet = now - os.path.getmtime(os.path.join(gitdir, "index")) > 5
+        except OSError:
+            index_quiet = True
+        if how and not busy and index_quiet and now - info["moved"] >= QUIET \
+                and info["tried"] != (info["oid"], info["base_oid"]):
+            info["updating"], info["tried"] = True, (info["oid"], info["base_oid"])
+            pool.submit(run_job, info, "updating", auto_update, info, how, list(sids))
+    save_tree(info)
+    return info
+
+
+def push_ui(name, text):
+    """Pipes a session's state to its bars. stdin must be closed (an open one makes `zellij pipe`
+    wait for more input) and a stuck call is given up on: the next round sends again."""
+    try:
+        return subprocess.run(["zellij", "-s", name, "pipe", "--name", "zc-ui", "--", text],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def ui_tick(name, st, pool, force=False):
+    """Works out what a session's bars should show and sends it when it changed."""
+    now = time.time()
+    ui = st.setdefault("ui", {"sent": None, "sent_at": 0, "dirs": {}, "seen": {}})
+    with open(os.path.join(info_root(), name, "session-metadata.kdl")) as f:
+        meta = meta_state(f.read())
+    if not meta["tabs"]:
+        return
+    view = st.get("base")
+    if view is not None:
+        for pid, p in view["panes"].items():
+            if p["leaf"] is not None:
+                ui["dirs"][pid] = abs_cwd(view, p["leaf"].prop("cwd"))
+    claudes = (gen_for(name, st["srv"]) or {}).get("panes", {})
+    shown = meta["floating_shown"]
+    panes, trees = {}, {}
+    for pid, p in meta["panes"].items():
+        entry = claudes.get(str(pid)) or {}
+        cwd = entry.get("cwd") or ui["dirs"].get(pid)
+        if not cwd:
+            continue
+        focused = p["tab"] == meta["active"] and p["focused"] and p["floating"] == shown[p["tab"]]
+        sid = entry.get("session_id")
+        state, since = claude_state(sid, entry.get("pid")) if sid else (None, 0)
+        repo = repo_of(cwd)
+        panes[pid] = {"tab": p["tab"], "cwd": cwd, "sid": sid, "state": state, "since": since,
+                      "focused": focused, "top": repo[0] if repo else None}
+        if repo:
+            t = trees.setdefault(repo, {"focused": False, "busy": False, "sids": set()})
+            t["focused"] |= focused
+            t["busy"] |= state == "busy"
+            if sid:
+                t["sids"].add(sid)
+    infos = {repo[0]: keep_tree(name, repo, t["focused"], t["busy"], t["sids"], pool, force)
+             for repo, t in trees.items()}
+    g = glyphs()
+    payload = {"v": 1, "panes": {}, "tabs": {}, "alerts": []}
+    marks = {}
+    for pid, p in sorted(panes.items()):
+        info = infos.get(p["top"])
+        entry = {"dir": info["name"] if info else ("~" if p["cwd"] == HOME else os.path.basename(p["cwd"]) or "/"),
+                 "l": tree_spans(info, rule_for(info)["update"] != "off") if info else [], "r": []}
+        m = marks.setdefault(p["tab"], {})
+        if info and tree_warning(info):
+            m["warn"] = True
+        if p["sid"]:
+            entry["r"].append(memory_module(p["sid"]))
+            if p["focused"]:
+                ui["seen"][p["sid"]] = now
+            if p["state"] == "ask":
+                m["ask"] = True
+            elif p["state"] == "busy":
+                m["busy"] = True
+            elif p["since"] > ui["seen"].setdefault(p["sid"], now):
+                m["done"] = True  # finished while the user was somewhere else
+        payload["panes"][str(pid)] = entry
+    for tab, m in marks.items():
+        spans = []
+        if m.get("warn"):
+            spans.append(span(g["warn"], "red"))
+        if m.get("ask"):
+            spans.append(span(g["ask"], "yellow"))
+        elif m.get("done"):
+            spans.append(span(g["done"], "green"))
+        elif m.get("busy"):
+            spans.append(span(g["busy"], "dim"))
+        if spans:
+            payload["tabs"][str(tab)] = spans
+    warned = sum(1 for m in marks.values() if m.get("warn"))
+    if warned:
+        payload["alerts"].append(span("%s %d" % (g["warn"], warned), "red", 1))
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    record = {"focused": next((pid for pid, p in panes.items() if p["focused"]), None),
+              "panes": {str(pid): {k: p[k] for k in ("tab", "cwd", "sid", "top", "state")}
+                        for pid, p in panes.items()}}
+    if record != ui.get("record"):
+        write_json(os.path.join(UI_STATE, name + ".json"), record)
+        ui["record"] = record
+    if text != ui["sent"] or now - ui["sent_at"] > 20:
+        if push_ui(name, text):
+            ui["sent"], ui["sent_at"] = text, now
+
+
+def ui_loop(state):
+    """The watcher's second thread: git, pull requests and the bars, once a second. Slow work
+    (fetch, the GitHub CLI, an update) runs in a small pool so the bars never wait for it."""
+    pool = ThreadPoolExecutor(max_workers=3)
+    errors, poked = {}, 0
+    while True:
+        started = time.time()
+        try:
+            stamp = os.path.getmtime(POKE)
+        except OSError:
+            stamp = 0
+        force, poked = stamp > poked, stamp
+        for name in list(state):
+            try:
+                ui_tick(name, state[name], pool, force)
+            except Exception as e:
+                if time.time() - errors.get(name, 0) > 300:
+                    errors[name] = time.time()
+                    log("ui %s: error %r" % (name, e))
+        time.sleep(max(0.2, 1.0 - (time.time() - started)))
+
+
+# ---------------------------------------------------------------- by hand: status, update, menu
+
+ANSI = {"red": "31", "green": "32", "yellow": "33", "blue": "34", "magenta": "35", "cyan": "36",
+        "orange": "38;5;208", "dim": "2", "": "39"}
+MODES = ("off", "auto", "rebase", "merge")
+MODE_TEXT = {"off": "off", "auto": "on (rebase what is local, merge what is pushed)",
+             "rebase": "on (always rebase)", "merge": "on (always merge)"}
+
+
+def paint(text, colour="", bold=False):
+    return "\x1b[%s%sm%s\x1b[0m" % ("1;" if bold else "", ANSI.get(colour, "39"), text)
+
+
+def tree_now(path):
+    """A fresh record of the work tree of `path`, with what only the watcher asks for (the pull
+    request) taken from its last look."""
+    repo = repo_of(path)
+    if not repo:
+        return None
+    info = refresh_git(*repo)
+    saved = saved_tree(repo[0]) or {}
+    if info.get("pr") is None and saved.get("pr") and saved.get("branch") == info.get("branch"):
+        info["pr"], info["pr_error"] = saved["pr"], saved.get("pr_error")
+        info = refresh_git(*repo)  # its base may not be the default branch
+    if info.get("update") is None:
+        info["update"] = last_update(repo[0])
+    return info
+
+
+def describe(info):
+    """A work tree in a few labelled lines: [(label, text, colour)]."""
+    rule = rule_for(info)
+    lines = []
+    branch = info["branch"] or "detached at %s" % (info["oid"] or "?")[:9]
+    if info["base"] and not info["is_default"]:
+        branch += " → " + info["base_name"]
+    elif info["is_default"]:
+        branch += " (the default branch)"
+    lines.append(("Branch", branch, "blue"))
+    if info["base"]:
+        standing = "%d ahead, %d behind %s" % (info["ahead"], info["behind"], info["base"])
+        colour = ""
+        if info["merge"] == "conflict":
+            standing += "; conflicts in " + (", ".join(info["files"][:4]) or "some files")
+            if len(info["files"]) > 4:
+                standing += " and %d more" % (len(info["files"]) - 4)
+            colour = "red"
+        elif info["behind"] and info["merge"] == "clean":
+            standing += "; comes in cleanly"
+            colour = "yellow"
+        lines.append(("Standing", standing, colour))
+    if info["op"]:
+        lines.append(("State", "%s in progress" % info["op"], "red"))
+    changes = ", ".join("%d %s" % (info[k], k) for k in ("staged", "changed", "untracked", "conflicted") if info[k])
+    lines.append(("Changes", changes or "none", "yellow" if changes else "dim"))
+    if info["upstream"]:
+        push = ", ".join(x for x in ("%d to push" % info["up_ahead"] if info["up_ahead"] else "",
+                                     "%d to pull" % info["up_behind"] if info["up_behind"] else "") if x)
+        lines.append(("Pushed", "%s%s" % (info["upstream"], " (%s)" % push if push else ""), ""))
+    elif info["branch"] and info["remote"]:
+        lines.append(("Pushed", "not yet", "dim"))
+    pr = info.get("pr")
+    if pr:
+        text = "#%s %s" % (pr["number"], pr["state"])
+        if pr["state"] in ("open", "draft"):
+            text += "".join(", " + x for x in (
+                "checks " + pr["checks"] if pr["checks"] else "",
+                {"approved": "approved", "changes": "changes requested", "required": "review required"}.get(pr["review"], ""),
+                "HAS CONFLICTS" if pr["mergeable"] == "conflict" else "",
+                "behind its base" if pr["merge_state"] == "behind" else "") if x)
+        colour = "red" if pr["mergeable"] == "conflict" and pr["state"] in ("open", "draft") else \
+            {"open": "green", "merged": "magenta", "closed": "red"}.get(pr["state"], "dim")
+        lines.append(("PR", text, colour))
+    elif info["is_default"] or not info["branch"]:
+        pass
+    elif not rule["pr"]:
+        lines.append(("PR", "lookups are off for this remote (config.ini)", "dim"))
+    elif info.get("pr_error"):
+        lines.append(("PR", "lookup failed: " + info["pr_error"], "red"))
+    elif pr == {}:
+        lines.append(("PR", "none for this branch", "dim"))
+    else:
+        lines.append(("PR", "not looked up yet", "dim"))
+    how, why = update_plan(info, rule["update"])
+    text = MODE_TEXT[rule["update"]]
+    if how:
+        text += "; next: " + {"ff": "fast-forward", "rebase": "rebase", "merge": "merge"}[how]
+    elif info.get("behind"):
+        text += "; waits: " + why
+    lines.append(("Auto-update", text, "green" if rule["update"] != "off" else "dim"))
+    up = info.get("update")
+    if info.get("update_error"):
+        lines.append(("Last", info["update_error"], "red"))
+    elif up and up.get("branch") == info["branch"]:
+        done = {"ff": "fast-forwarded to", "rebase": "rebased onto", "merge": "merged"}[up["how"]]
+        lines.append(("Last", "%s %s %s ago, %d commits (%s → %s)"
+                      % (done, up["base"], ago(up["at"]), up["n"], up["from"][:7], up["to"][:7]), "green"))
+    if info.get("fetch_error"):
+        lines.append(("Fetch", info["fetch_error"], "red"))
+    return lines
+
+
+def update_now(path, fetch=True):
+    """`zellij-claude update`: fetch, then bring the base branch in if that is safe."""
+    info = tree_now(path)
+    if info is None:
+        return False, "not in a git work tree"
+    if fetch and info["remote"]:
+        git_fetch(info)
+        info = refresh_git(info["top"], info["gitdir"], info["common"])
+    how, why = update_plan(info, rule_for(info)["update"])
+    if not how:
+        return False, why
+    done, text = run_update(info, how)
+    poke()
+    return done, text
+
+
+def pane_record_ui(name, pane=None):
+    """(pane id, what the watcher knows about it) for a pane of a session, the focused one by default."""
+    rec = read_json(os.path.join(UI_STATE, "%s.json" % name)) or {}
+    if pane is None:
+        pane = rec.get("focused")
+    return pane, (rec.get("panes") or {}).get(str(pane))
+
+
+def pr_url(info):
+    """The pull request's page, or the page that opens one for the branch."""
+    pr = info.get("pr") or {}
+    if pr.get("url"):
+        return pr["url"]
+    if info.get("slug") and info.get("branch") and info.get("base_name") and not info["is_default"]:
+        return "https://%s/%s/compare/%s...%s?expand=1" % (real_host(info["host"]), info["slug"],
+                                                          info["base_name"], info["branch"])
+    return None
+
+
+def open_url(url):
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    try:
+        subprocess.Popen([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def open_menu(name, pane):
+    """Alt g: the pane's menu in a floating pane (its close is not remembered as a closed pane)."""
+    pane, rec = pane_record_ui(name, pane)
+    if pane is None:
+        return
+    zj(name, "new-pane", "--floating", "--close-on-exit", "--name", "zellij-claude", "--width", "78",
+       "--height", "22", "--", os.path.abspath(__file__), "menu-ui", "--session", name, "--pane", str(pane))
+
+
+def toggle_memory(name, pane):
+    """Ctrl p m: the memory of the Claude session in the pane, on or off."""
+    pane, rec = pane_record_ui(name, pane)
+    if not rec or not rec.get("sid"):
+        return None
+    pref = set_memory_pref(rec["sid"], on=not memory_pref(rec["sid"])["on"])
+    add_note(rec["sid"], memory_context(rec["sid"]) or
+             "Memory is switched on again for this session (the user did that in zellij-claude).")
+    log("memory %s pane %s (%s): %s" % (name, pane, rec["sid"][:8], "on" if pref["on"] else "off"))
+    return pref
+
+
+def menu_lines(name, pane, message, picking):
+    """The menu as text: what is known about the pane, then the keys."""
+    _, rec = pane_record_ui(name, pane)
+    out, keys = [], []
+    if not rec:
+        return ["", "  " + paint("zellij-claude knows nothing about this pane yet.", "dim"),
+                "  " + paint("(is the watcher running? `zellij-claude ensure-watch`)", "dim"), "",
+                "  " + paint("q", "blue", True) + " close"], None, None
+    info = tree_now(rec["cwd"])
+    sid = rec.get("sid")
+    title = info["name"] if info else (os.path.basename(rec["cwd"]) or rec["cwd"])
+    out += ["", "  " + paint(title, "", True) + paint("   " + (info["top"] if info else rec["cwd"]).replace(HOME, "~"), "dim"), ""]
+    if info:
+        for label, text, colour in describe(info):
+            out.append("  %s %s" % (paint("%-12s" % label, "dim"), paint(text, colour)))
+    else:
+        out.append("  " + paint("not a git work tree", "dim"))
+    if sid:
+        pref = memory_pref(sid)
+        mdir = memory_dir(rec["cwd"])
+        where = "Claude Code auto memory" if pref["provider"] == BUILT_IN else pref["provider"].partition(":")[2]
+        out.append("  %s %s" % (paint("%-12s" % "Memory", "dim"),
+                                paint("on, in " + where, "magenta") if pref["on"] else paint("off for this session", "red")))
+        method = memory_sync_method(mdir)
+        last = read_json(synced_path(mdir)) or {}
+        if method is None:
+            sync = paint("no git remote for this memory (zellij-claude memory remote URL)", "dim")
+        elif not pref["sync"]:
+            sync = paint("off for this session", "dim")
+        else:
+            sync = paint("on", "green") + paint(
+                (", last %s ago: %s" % (ago(last["at"]), last.get("text", ""))) if last else ", nothing sent yet",
+                "dim" if last.get("ok", True) else "red")
+        out.append("  %s %s" % (paint("%-12s" % "Memory sync", "dim"), sync))
+    out.append("")
+    if picking is not None:
+        out.append("  " + paint("Where this session keeps its memory:", "", True))
+        for i, prov in enumerate(picking):
+            mark = paint(" ← now", "green") if sid and memory_pref(sid)["provider"] == prov["id"] else ""
+            out.append("   %s  %s %s%s" % (paint(str(i + 1), "blue", True), prov["name"],
+                                          paint("(%s)" % prov["kind"], "dim"), mark))
+        out += ["", "  " + paint("1-%d" % len(picking), "blue", True) + " choose   " + paint("Esc", "blue", True) + " back"]
+    else:
+        def key(k, text):
+            return "%s %s" % (paint(k, "blue", True), text)
+        if info:
+            rule = rule_for(info)
+            base = info["base_name"] or "the base branch"
+            keys.append((key("u", "update from %s now" % base), key("a", "auto-update: " + rule["update"])))
+            keys.append((key("f", "fetch"), key("z", "undo the last update") if last_update(info["top"]) else ""))
+            keys.append((key("o", "open the pull request" if (info.get("pr") or {}).get("url")
+                             else "open a pull request"), ""))
+        if sid:
+            pref = memory_pref(sid)
+            keys.append((key("m", "memory: " + ("on" if pref["on"] else "off")),
+                         key("s", "send memory to git: " + ("on" if pref["sync"] else "off"))))
+            keys.append((key("p", "choose where memory lives"), key("S", "send memory now")))
+        for left, right in keys:
+            pad = 40 - len(re.sub(r"\x1b\[[0-9;]*m", "", left))
+            out.append("  " + left + " " * max(2, pad) + right)
+        out.append("  " + key("q", "close"))
+    if message:
+        out += ["", "  " + message]
+    return out, info, rec
+
+
+def menu_ui(name, pane):
+    """The menu's loop, run inside the floating pane."""
+    import select
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    message, picking = "", None
+    w = sys.stdout.write
+    try:
+        tty.setcbreak(fd)
+        w("\x1b[?25l")
+        while True:
+            lines, info, rec = menu_lines(name, pane, message, picking)
+            w("\x1b[H\x1b[2J" + "\r\n".join(lines))
+            sys.stdout.flush()
+            ready, _, _ = select.select([fd], [], [], 3)
+            if not ready:
+                continue  # redraw: the watcher may have learned more
+            k = os.read(fd, 8).decode("utf-8", "replace")
+            sid = rec.get("sid") if rec else None
+            message = ""
+            if picking is not None:
+                if k.isdigit() and 0 < int(k) <= len(picking) and sid:
+                    chosen = picking[int(k) - 1]
+                    set_memory_pref(sid, provider=chosen["id"], on=True)
+                    add_note(sid, memory_context(sid) or "This session keeps its memory in Claude Code's "
+                                                         "own memory files again (chosen in zellij-claude).")
+                    log("memory %s (%s): provider %s" % (name, sid[:8], chosen["id"]))
+                    message = paint("memory now lives in " + chosen["name"], "green")
+                picking = None
+                continue
+            if k in ("q", "\x1b", "\r", "\n", "\x03", "\x04"):
+                return
+            if info and k == "u":
+                w("\r\n\r\n  " + paint("fetching and updating …", "dim"))
+                sys.stdout.flush()
+                done, text = update_now(info["top"])
+                message = paint(text, "green" if done else "yellow")
+            elif info and k == "a":
+                mode = MODES[(MODES.index(rule_for(info)["update"]) + 1) % len(MODES)]
+                set_git_pref(info["top"], "update", mode)
+                log("git %s: auto-update set to %s" % (info["top"], mode))
+                message = paint("auto-update: " + MODE_TEXT[mode], "green" if mode != "off" else "dim")
+            elif info and k == "f":
+                w("\r\n\r\n  " + paint("fetching …", "dim"))
+                sys.stdout.flush()
+                error = git_fetch(info) if info["remote"] else "no remote"
+                poke()
+                message = paint("fetch failed: " + error, "red") if error else paint("fetched", "green")
+            elif info and k == "z":
+                done, text = undo_update(info["top"])
+                message = paint(text, "green" if done else "yellow")
+            elif info and k == "o":
+                url = pr_url(info)
+                message = paint("opened " + url, "green") if url and open_url(url) else \
+                    paint("no pull request page for this branch", "yellow")
+            elif sid and k == "m":
+                pref = toggle_memory(name, pane)
+                message = paint("memory on", "green") if pref["on"] else \
+                    paint("memory off: this session no longer reads or saves memory", "yellow")
+            elif sid and k == "s":
+                pref = set_memory_pref(sid, sync=not memory_pref(sid)["sync"])
+                message = paint("memory is sent to git after each turn" if pref["sync"]
+                                else "this session no longer sends memory to git", "green" if pref["sync"] else "yellow")
+            elif sid and k == "S":
+                w("\r\n\r\n  " + paint("sending memory …", "dim"))
+                sys.stdout.flush()
+                done, text = sync_memory(memory_dir(rec["cwd"]), sid, force=True)
+                message = paint(text, "green" if done else "red")
+            elif sid and k == "p":
+                picking = memory_providers(rec["cwd"])
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        w("\x1b[?25h")
+        sys.stdout.flush()
+
+
+def segment(cwd, sid=None):
+    """Branch, standing, pull request and memory as one coloured piece of text, for Claude Code's
+    status line. Empty when the watcher has no fresh record of the work tree."""
+    parts = []
+    top = find_top(cwd) if cwd else None
+    tree = saved_tree(top) if top else None
+    if tree and time.time() - (tree.get("status_at") or 0) < 120:
+        for s in tree_spans(tree, tree.get("auto", "off") != "off"):
+            if s["p"] <= 6:
+                parts.append(paint(s["t"], s["c"], s.get("b", False)))
+    if sid:
+        pref = memory_pref(sid)
+        if not pref["on"]:
+            parts.append(paint("memory off", "red"))
+        elif pref["provider"] != BUILT_IN:
+            parts.append(paint("memory: " + pref["provider"].partition(":")[2], "magenta"))
+    return " ".join(parts)
+
+
+def statusline():
+    """A whole status line for Claude Code (`"statusLine": {"type": "command", "command":
+    "zellij-claude statusline"}`): folder, branch and pull request, memory, model, context."""
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        data = {}
+    cwd = (data.get("workspace") or {}).get("current_dir") or data.get("cwd") or os.getcwd()
+    parts = [paint(cwd.replace(HOME, "~", 1) if cwd.startswith(HOME) else cwd, "dim")]
+    seg = segment(cwd, data.get("session_id"))
+    if seg:
+        parts.append(seg)
+    model = (data.get("model") or {}).get("display_name")
+    if model:
+        parts.append(paint(model, "dim"))
+    used = (data.get("context_window") or {}).get("used_percentage")
+    if isinstance(used, (int, float)):
+        parts.append(paint("%.0f%%" % used, "red" if used >= 80 else "yellow" if used >= 50 else "green"))
+    print((" " + paint("│", "dim") + " ").join(parts))
+
+
+def options(args, *names):
+    """--name value pairs from a command line: ({name: value}, the other arguments)."""
+    opts, rest, i = {}, [], 0
+    while i < len(args):
+        if args[i] in names and i + 1 < len(args):
+            opts[args[i]] = args[i + 1]
+            i += 2
+        else:
+            rest.append(args[i])
+            i += 1
+    return opts, rest
+
+
+def target_session(opts):
+    name = opts.get("--session") or os.environ.get("ZELLIJ_SESSION_NAME")
+    if opts.get("--server-pid"):
+        name = session_of_server(int(opts["--server-pid"])) or name
+    return name
+
+
+def memory_command(args):
+    """zellij-claude memory [on|off|toggle|sync|providers|provider ID|remote URL]
+    for the Claude session of a pane (--session NAME --pane ID, default: the focused one) or --sid."""
+    opts, rest = options(args, "--session", "--pane", "--sid", "--server-pid", "--dir")
+    what = rest[0] if rest else "show"
+    name = target_session(opts)
+    sid, cwd = opts.get("--sid"), opts.get("--dir") or os.getcwd()
+    if not sid and name:
+        _, rec = pane_record_ui(name, opts.get("--pane"))
+        if rec and rec.get("sid"):
+            sid, cwd = rec["sid"], opts.get("--dir") or rec["cwd"]
+    mdir = memory_dir(cwd)
+    if what == "remote" and len(rest) > 1:
+        done, text = memory_remote(mdir, rest[1])
+        print("%s: %s" % (mdir, text))
+        sys.exit(0 if done else 1)
+    if what == "providers":
+        for prov in memory_providers(cwd):
+            print("%-28s %s%s" % (prov["id"], prov["kind"], "" if prov["likely"] else "  (does not look like memory)"))
+        return
+    if what == "sync":
+        done, text = sync_memory(mdir, sid or "", force=True)
+        print("%s: %s" % (mdir, text))
+        sys.exit(0 if done else 1)
+    if not sid:
+        print("no Claude session found (give --sid, or --session and --pane)", file=sys.stderr)
+        sys.exit(1)
+    before = memory_pref(sid)
+    if what in ("on", "off", "toggle"):
+        on = not before["on"] if what == "toggle" else what == "on"
+        set_memory_pref(sid, on=on)
+        add_note(sid, memory_context(sid) or
+                 "Memory is switched on again for this session (the user did that in zellij-claude).")
+        log("memory %s: %s" % (sid[:8], "on" if on else "off"))
+    elif what == "provider" and len(rest) > 1:
+        set_memory_pref(sid, provider=rest[1], on=True)
+        log("memory %s: provider %s" % (sid[:8], rest[1]))
+    pref = memory_pref(sid)
+    method = memory_sync_method(mdir)
+    print("session   %s\nmemory    %s\nprovider  %s\nfiles     %s\nto git    %s" % (
+        sid, "on" if pref["on"] else "off", pref["provider"], mdir,
+        "no remote set up" if method is None else ("on" if pref["sync"] else "off") + " (%s)" % method[0]))
+
+
 # ---------------------------------------------------------------- hook
 
+def tell_claude(event, text):
+    """Hook output that Claude Code adds to the session's context."""
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+    sys.stdout.flush()
+
+
+def sync_due(data):
+    """The memory directory to send to its git remote after this turn, if the session wants that
+    and something changed."""
+    sid = data.get("session_id") or ""
+    pref = memory_pref(sid)
+    if not (pref["on"] and pref["sync"] and pref["provider"] == BUILT_IN and data.get("cwd")):
+        return None
+    mdir = memory_dir(data["cwd"])
+    if not os.path.isdir(mdir) or memory_sync_method(mdir) is None:
+        return None
+    last = read_json(synced_path(mdir)) or {}
+    return mdir if not last.get("ok") or last.get("stamp", 0) < memory_stamp(mdir) else None
+
+
 def hook():
-    if not os.environ.get("ZELLIJ_PANE_ID"):
-        return
     try:
         data = json.load(sys.stdin)
     except ValueError:
         return
-    event = data.get("hook_event_name")
+    event, sid = data.get("hook_event_name"), data.get("session_id") or ""
+    if event == "PreToolUse":  # only reached while some session's memory is off or moved
+        why = memory_verdict(data)
+        if why:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                     "permissionDecision": "deny",
+                                                     "permissionDecisionReason": why}}))
+        return
+    if not os.environ.get("ZELLIJ_PANE_ID"):
+        return
+    note_claude(event, data)
+    if event == "UserPromptSubmit":
+        notes = take_notes(sid)
+        if notes:
+            tell_claude(event, "\n".join(notes))
+        return
+    if event == "Notification":
+        return
+    if event == "SessionStart":
+        context = memory_context(sid)
+        if context:
+            tell_claude(event, context)
+    to_sync = sync_due(data) if event == "Stop" else None
     procs = ps_table()
     pid = os.getppid()
     while pid in procs and not is_claude(procs[pid]):
@@ -1459,7 +3090,7 @@ def hook():
             last = float(open(os.path.join(STATE, "last-snapshot")).read())
         except (OSError, ValueError):
             last = 0
-        if time.time() - last < STOP_INTERVAL:
+        if time.time() - last < STOP_INTERVAL and not to_sync:
             return
     if os.fork():
         return
@@ -1472,6 +3103,12 @@ def hook():
         fix_all()
     except Exception as e:
         log("hook error: %r" % e)
+    if to_sync:
+        try:
+            sync_memory(to_sync, sid)
+            poke()
+        except Exception as e:
+            log("hook memory sync error: %r" % e)
     try:
         ensure_watch()
     except Exception as e:
@@ -1527,6 +3164,67 @@ def main():
     elif cmd == "revive":
         name = sys.argv[2]
         print(revive(name, server_id(name), force=True)[1])
+    elif cmd == "status":
+        info = tree_now(os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else os.getcwd()))
+        if info is None:
+            print("not in a git work tree")
+            sys.exit(1)
+        rule = remote_rule(info["remote"])
+        print("%s  %s" % (paint(info["name"], "", True), info["top"]))
+        for label, text, colour in describe(info):
+            print("  %s %s" % (paint("%-12s" % label, "dim"), paint(text, colour)))
+        print("  %s %s  (pull requests: %s, fetch: %s)" % (
+            paint("%-12s" % "Remote", "dim"), info["remote"] or "none",
+            rule["pr"] or "off", "on" if rule["fetch"] else "off"))
+        url = pr_url(info)
+        if url:
+            print("  %s %s" % (paint("%-12s" % "Page", "dim"), url))
+    elif cmd == "update":
+        rest = [a for a in sys.argv[2:] if a != "--no-fetch"]
+        done, text = update_now(os.path.abspath(rest[0] if rest else os.getcwd()), "--no-fetch" not in sys.argv)
+        print(text)
+        sys.exit(0 if done else 1)
+    elif cmd == "undo":
+        done, text = undo_update(os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else os.getcwd()))
+        print(text)
+        sys.exit(0 if done else 1)
+    elif cmd == "auto":
+        mode = sys.argv[2] if len(sys.argv) > 2 else ""
+        repo = repo_of(os.path.abspath(sys.argv[3] if len(sys.argv) > 3 else os.getcwd()))
+        if mode not in MODES or not repo:
+            print("usage: zellij-claude auto off|auto|rebase|merge [DIR]   (inside a git work tree)")
+            sys.exit(1)
+        set_git_pref(repo[0], "update", mode)
+        print("%s: auto-update %s" % (repo[0], MODE_TEXT[mode]))
+    elif cmd == "memory":
+        memory_command(sys.argv[2:])
+    elif cmd in ("menu", "memory-toggle"):
+        opts, _ = options(sys.argv[2:], "--session", "--pane", "--server-pid")
+        name = target_session(opts)
+        try:
+            (open_menu if cmd == "menu" else toggle_memory)(name, opts.get("--pane"))
+        except Exception as e:
+            log("%s %s error: %r" % (cmd, name, e))
+    elif cmd == "menu-ui":
+        opts, _ = options(sys.argv[2:], "--session", "--pane")
+        menu_ui(opts.get("--session"), opts.get("--pane"))
+    elif cmd == "segment":
+        try:
+            print(segment(sys.argv[2] if len(sys.argv) > 2 else os.getcwd(),
+                          sys.argv[3] if len(sys.argv) > 3 else None))
+        except Exception as e:
+            log("segment error: %r" % e)
+    elif cmd == "statusline":
+        statusline()
+    elif cmd == "config":
+        conf = config()
+        print("%s%s" % (CONFIG, "" if os.path.exists(CONFIG) else "  (not there: the defaults apply)"))
+        for key in ("icons", "update", "fetch", "fetch_every", "pr_every"):
+            print("  %-12s %s" % (key, conf[key]))
+        for pattern, words in conf["remotes"]:
+            print("  remote %-40s %s" % (pattern, words))
+        for pattern, command in conf["memory_sync"]:
+            print("  memory sync %-35s %s" % (pattern, command))
     else:
         print(__doc__)
         sys.exit(1)
