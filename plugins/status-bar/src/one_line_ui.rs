@@ -52,7 +52,7 @@ fn to_base_mode(base_mode: InputMode) -> Action {
     Action::SwitchToMode(base_mode)
 }
 
-fn base_mode_locked_mode_indicators(help: &ModeInfo) -> HashMap<InputMode, Vec<KeyShortcut>> {
+pub(crate) fn base_mode_locked_mode_indicators(help: &ModeInfo) -> HashMap<InputMode, Vec<KeyShortcut>> {
     let locked_binds = &help.get_keybinds_for_mode(InputMode::Locked);
     let normal_binds = &help.get_keybinds_for_mode(InputMode::Normal);
     let pane_binds = &help.get_keybinds_for_mode(InputMode::Pane);
@@ -268,7 +268,7 @@ fn base_mode_locked_mode_indicators(help: &ModeInfo) -> HashMap<InputMode, Vec<K
     ])
 }
 
-fn base_mode_normal_mode_indicators(help: &ModeInfo) -> HashMap<InputMode, Vec<KeyShortcut>> {
+pub(crate) fn base_mode_normal_mode_indicators(help: &ModeInfo) -> HashMap<InputMode, Vec<KeyShortcut>> {
     let locked_binds = &help.get_keybinds_for_mode(InputMode::Locked);
     let normal_binds = &help.get_keybinds_for_mode(InputMode::Normal);
     let pane_binds = &help.get_keybinds_for_mode(InputMode::Pane);
@@ -785,7 +785,7 @@ fn secondary_keybinds(help: &ModeInfo, tab_info: Option<&TabInfo>, max_len: usiz
         .map(|t| t.are_floating_panes_visible)
         .unwrap_or(false);
     // zc: the direct reopen key (Alt u)
-    let reopen_key_to_display = crate::reopen_direct_keys(binds);
+    let reopen_key_to_display = crate::pipe_direct_key(binds, 'u');
 
     let common_modifiers = get_common_modifiers(
         [
@@ -1244,7 +1244,7 @@ fn full_shortcut_list_nonstandard_mode(help: &ModeInfo) -> LinePart {
 }
 
 #[rustfmt::skip]
-fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier>)> {
+pub(crate) fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier>)> {
     use Action as A;
     use InputMode as IM;
     use Direction as Dir;
@@ -1252,6 +1252,8 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
     use actions::SearchOption as SOpt;
 
     let mut old_keymap = mi.get_mode_keybinds();
+    // zc: the zellij-claude keys all look alike to a plugin, so they are found in the full keymap
+    let zc_keys = old_keymap.clone();
     let s = |string: &str| string.to_string();
 
     // Find a keybinding to get back to "Normal" input mode. In this case we prefer '\n' over other
@@ -1288,7 +1290,9 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
             action_key_group(&km, &[&[A::MoveFocus(Dir::Left)], &[A::MoveFocus(Dir::Down)],
                 &[A::MoveFocus(Dir::Up)], &[A::MoveFocus(Dir::Right)]])),
         (s("Close"), s("Close"), single_action_key(&km, &[A::CloseFocus, TO_NORMAL])),
-        (s("Reopen closed"), s("Reopen"), crate::reopen_mode_keys(&km)),
+        (s("Reopen closed"), s("Reopen"), crate::pipe_mode_key(&zc_keys, 'u')),
+        (s("Git and pull request"), s("Git"), crate::pipe_mode_key(&zc_keys, 'g')),
+        (s("Claude memory"), s("Memory"), crate::pipe_mode_key(&zc_keys, 'm')),
         (s("Rename"), s("Rename"),
             single_action_key(&km, &[A::SwitchToMode(IM::RenamePane), A::PaneNameInput(vec![0])])),
         (s("Toggle Fullscreen"), s("Fullscreen"), single_action_key(&km, &[A::ToggleFocusFullscreen, TO_NORMAL])),
@@ -1319,7 +1323,7 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
         (s("New"), s("New"), single_action_key(&km, &[A::NewTab(None, vec![], None, None, None, true), TO_NORMAL])),
         (s("Change focus"), s("Move"), focus_keys),
         (s("Close"), s("Close"), single_action_key(&km, &[A::CloseTab, TO_NORMAL])),
-        (s("Reopen closed"), s("Reopen"), crate::reopen_mode_keys(&km)),
+        (s("Reopen closed"), s("Reopen"), crate::pipe_mode_key(&zc_keys, 'u')),
         (s("Rename"), s("Rename"),
             single_action_key(&km, &[A::SwitchToMode(IM::RenameTab), A::TabNameInput(vec![0])])),
         (s("Sync"), s("Sync"), single_action_key(&km, &[A::ToggleActiveSyncTab, TO_NORMAL])),
@@ -1449,6 +1453,11 @@ fn single_action_key(
     keymap: &[(KeyWithModifier, Vec<Action>)],
     action: &[Action],
 ) -> Vec<KeyWithModifier> {
+    // zc: a binding that does exactly this wins over one that only starts with it (in pane mode
+    // `w` toggles the floating panes and returns; the shared `Alt f` only toggles)
+    if let Some((key, _)) = keymap.iter().find(|(_, acvec)| acvec.as_slice() == action) {
+        return vec![key.clone()];
+    }
     let mut matching = keymap.iter().find_map(|(key, acvec)| {
         if acvec.iter().next() == action.iter().next() {
             Some(key.clone())

@@ -1,9 +1,9 @@
 [package]
 name = "status-bar"
-version = "0.42.2-zc1"
+version = "0.42.2-zc2"
 edition = "2021"
 license = "MIT"
-description = "zellij 0.42.2 status-bar with the zellij-claude reopen shortcuts (fork of zellij-org/zellij default-plugins/status-bar)"
+description = "zellij 0.42.2 status-bar in the zellij-claude look: mode block, the focused pane's branch and pull request, flat key hints (fork of zellij-org/zellij default-plugins/status-bar)"
 
 [dependencies]
 colored = "2"
@@ -16,3 +16,4 @@ thiserror = "1.0.30"
 unicode-width = "0.1.8"
 zellij-tile = "=0.42.2"
 zellij-tile-utils = "=0.42.2"
+zc-ui = { path = "../zc-ui" }

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Add (or remove) zellij-claude's part of a zellij config.kdl.
 
-    patch_config.py CONFIG --plugins DIR        add: reopen keys, status bar, helper, options
+    patch_config.py CONFIG --plugins DIR [--icons nerd|plain]
+                                                add: the keys, both bars, the helper, options
     patch_config.py CONFIG --remove             take it all out again, restoring replaced lines
 
 Everything added sits between `// >>> zellij-claude` and `// <<< zellij-claude`; a line it
@@ -25,20 +26,38 @@ OPTIONS = [  # key, value, why
 ]
 
 
-def msg(payload, indent):
+def msg(name, payload, indent=4):
     i = " " * indent
-    return ['%sMessagePlugin "zc-helper" {' % i, '%s    name "zc-reopen"' % i,
+    return ['%sMessagePlugin "zc-helper" {' % i, '%s    name "%s"' % (i, name),
             '%s    payload "%s"' % (i, payload), "%s}" % i]
 
 
+def in_mode(key, name, payload):
+    return ['bind "%s" {' % key] + msg(name, payload) + ['    SwitchToMode "normal"', "}"]
+
+
+def direct(key, name, payload):
+    return ['bind "%s" {' % key] + msg(name, payload) + ["}"]
+
+
+# The status bar tells these keys apart by their letter (a plugin sees no more of them), so the
+# hints follow u = reopen, g = git, m = memory.
 BINDS = [  # (mode node, its arguments, key, lines at 4 spaces, what it does)
-    ("pane", [], "u", ['bind "u" {'] + msg("pane", 4) + ['    SwitchToMode "normal"', "}"],
-     "reopen the last closed pane"),
-    ("tab", [], "u", ['bind "u" {'] + msg("tab", 4) + ['    SwitchToMode "normal"', "}"],
-     "reopen the last closed tab"),
-    ("shared_except", ["locked"], "Alt u", ['bind "Alt u" {'] + msg("last", 4) + ["}"],
+    ("pane", [], "u", in_mode("u", "zc-reopen", "pane"), "reopen the last closed pane"),
+    ("pane", [], "g", in_mode("g", "zc-menu", "open"),
+     "the pane's menu: branch, pull request, update from the default branch, Claude's memory"),
+    ("pane", [], "m", in_mode("m", "zc-memory", "toggle"),
+     "switch the memory of the Claude session in this pane on or off"),
+    ("tab", [], "u", in_mode("u", "zc-reopen", "tab"), "reopen the last closed tab"),
+    ("shared_except", ["locked"], "Alt u", direct("Alt u", "zc-reopen", "last"),
      "reopen whatever was closed last"),
+    ("shared_except", ["locked"], "Alt g", direct("Alt g", "zc-menu", "open"), "the pane's menu"),
 ]
+# every distinct message runs in its own helper instance (the message is part of its configuration)
+MESSAGES = [("zc-reopen", "pane"), ("zc-reopen", "tab"), ("zc-reopen", "last"),
+            ("zc-menu", "open"), ("zc-memory", "toggle")]
+BARS = [("status-bar", "the status bar: mode, the pane's branch and pull request, the keys"),
+        ("tab-bar", "the tab bar: flat tabs with marks for what needs attention")]
 
 
 def strip(text):
@@ -67,7 +86,7 @@ def region(lines, indent, why=None, original=None):
     if why:
         body.append(pad + "// " + why)
     if original is not None:
-        body.append(pad + ORIG + original.strip())
+        body += [pad + ORIG + l.strip() for l in original.strip("\n").split("\n")]
     body += [(pad + l) if l else "" for l in lines]
     body.append(pad + END)
     return "\n".join(body) + "\n"
@@ -105,13 +124,14 @@ def default_plugins_block():
     return m.group(0) if m else 'plugins {\n    tab-bar location="zellij:tab-bar"\n    status-bar location="zellij:status-bar"\n}\n'
 
 
-def patch(text, plugins):
+def patch(text, plugins, icons="nerd"):
     text = strip(text)
     if text and not text.endswith("\n"):
         text += "\n"
     root = zc.parse(text)
     edits, warnings = [], []
-    bar = 'status-bar location="file:%s"' % os.path.join(plugins, "status-bar.wasm")
+    bars = {name: ['%s location="file:%s" {' % (name, os.path.join(plugins, name + ".wasm")),
+                   '    icons "%s"' % icons, "}"] for name, _ in BARS}
     helper = 'zc-helper location="file:%s"' % os.path.join(plugins, "zc-helper.wasm")
 
     kb = child(root, "keybinds")
@@ -121,7 +141,7 @@ def patch(text, plugins):
             head = mode + "".join(' "%s"' % a for a in args)
             lines += ["    %s {" % head, "        // " + why] + ["        " + l for l in bind] + ["    }"]
         lines.append("}")
-        edits.append((len(text), len(text), sep(text) + region(lines, 0, "zellij-claude reopen shortcuts")))
+        edits.append((len(text), len(text), sep(text) + region(lines, 0, "zellij-claude shortcuts")))
     else:
         missing = []
         for mode, args, key, bind, why in BINDS:
@@ -142,33 +162,34 @@ def patch(text, plugins):
                 head = mode + "".join(' "%s"' % a for a in args)
                 lines += ["%s {" % head] + ["    " + l for l in bind] + ["}"]
             pos = closing_line(text, kb)
-            edits.append((pos, pos, region(lines, len(kb.indent) + 4, "zellij-claude reopen shortcuts")))
+            edits.append((pos, pos, region(lines, len(kb.indent) + 4, "zellij-claude shortcuts")))
 
     pl = child(root, "plugins")
     if pl is None:
         block = default_plugins_block()
-        block = re.sub(r"^(\s*)status-bar location=\"[^\"]*\"", lambda m: m.group(1) + bar, block, flags=re.M)
+        for name, _ in BARS:
+            block = re.sub(r"^(\s*)%s location=\"[^\"]*\"[^\n]*" % name,
+                           lambda m: "\n".join(m.group(1) + l for l in bars[name]), block, flags=re.M)
         block = block.replace("plugins {\n", "plugins {\n    %s\n" % helper, 1)
         edits.append((len(text), len(text), sep(text) + region(block.rstrip("\n").split("\n"), 0,
-                                                           "plugin aliases, with zellij-claude's status bar")))
+                                                           "plugin aliases, with zellij-claude's bars")))
     else:
-        sb = child(pl, "status-bar")
-        if sb is not None:
-            s, e = line_start(text, sb.start), line_end(text, sb.end if not sb.block else sb.end)
-            edits.append((s, e, region([bar], len(sb.indent), "the status bar that shows the reopen keys",
-                                       original=text[s:e])))
-            ins = e
-        else:
-            ins = closing_line(text, pl)
-            edits.append((ins, ins, region([bar], len(pl.indent) + 4, "the status bar that shows the reopen keys")))
+        ins = closing_line(text, pl)
+        for name, why in BARS:
+            node = child(pl, name)
+            if node is not None:
+                s, e = line_start(text, node.start), line_end(text, node.end)
+                edits.append((s, e, region(bars[name], len(node.indent), why, original=text[s:e])))
+            else:
+                edits.append((ins, ins, region(bars[name], len(pl.indent) + 4, why)))
         if child(pl, "zc-helper") is None:
-            edits.append((ins, ins, region([helper], len(pl.indent) + 4, "runs the reopen keys in the background")))
+            edits.append((ins, ins, region([helper], len(pl.indent) + 4, "runs the keys in the background")))
 
     lp = child(root, "load_plugins")
     instances = []
-    for payload in ("pane", "tab", "last"):
-        instances += ["zc-helper {", '    name "zc-reopen"', '    payload "%s"' % payload, "}"]
-    why = "one background helper per reopen key (its message is part of its configuration)"
+    for name, payload in MESSAGES:
+        instances += ["zc-helper {", '    name "%s"' % name, '    payload "%s"' % payload, "}"]
+    why = "one background helper per message (the message is part of its configuration)"
     if lp is None:
         edits.append((len(text), len(text), sep(text) + region(["load_plugins {"] + ["    " + l for l in instances] + ["}"], 0, why)))
     else:
@@ -197,7 +218,9 @@ def patch(text, plugins):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("config")
-    ap.add_argument("--plugins", help="directory holding status-bar.wasm and zc-helper.wasm")
+    ap.add_argument("--plugins", help="directory holding status-bar.wasm, tab-bar.wasm and zc-helper.wasm")
+    ap.add_argument("--icons", choices=("nerd", "plain"), default="nerd",
+                    help="nerd: Nerd Font glyphs (Ghostty, kitty, WezTerm have them built in); plain: any font")
     ap.add_argument("--remove", action="store_true")
     ap.add_argument("--stdout", action="store_true", help="print instead of writing")
     a = ap.parse_args()
@@ -207,7 +230,7 @@ def main():
     else:
         if not a.plugins:
             ap.error("--plugins is required")
-        out, warnings = patch(text, os.path.abspath(os.path.expanduser(a.plugins)))
+        out, warnings = patch(text, os.path.abspath(os.path.expanduser(a.plugins)), a.icons)
     for w in warnings:
         print("zellij-claude: " + w, file=sys.stderr)
     if a.stdout:

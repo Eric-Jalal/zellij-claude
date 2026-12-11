@@ -4,6 +4,7 @@ mod first_line;
 mod one_line_ui;
 mod second_line;
 mod tip;
+mod zc_line;
 
 use ansi_term::{
     ANSIString,
@@ -41,6 +42,11 @@ struct State {
     display_system_clipboard_failure: bool,
     classic_ui: bool,
     base_mode_is_locked: bool,
+    // zc: the zellij-claude look (default) and what the host tells about each pane
+    zellij_look: bool,
+    icons: zc_ui::Icons,
+    panes: PaneManifest,
+    ui: zc_ui::UiState,
 }
 
 register_plugin!(State);
@@ -199,12 +205,20 @@ impl ZellijPlugin for State {
             .get("classic")
             .map(|c| c == "true")
             .unwrap_or(false);
+        // zc: `look "zellij"` keeps zellij's own ribbons; `icons "plain"` needs no Nerd Font
+        self.zellij_look = configuration.get("look").map(|l| l == "zellij").unwrap_or(false);
+        self.icons = zc_ui::Icons::from_config(&configuration);
         set_selectable(false);
-        // zc: a file: plugin needs this to receive ModeUpdate/TabUpdate (granted in permissions.kdl)
-        request_permission(&[PermissionType::ReadApplicationState]);
+        // zc: a file: plugin needs these to receive ModeUpdate/TabUpdate/PaneUpdate and the data
+        // zellij-claude pipes in (granted ahead in permissions.kdl)
+        request_permission(&[
+            PermissionType::ReadApplicationState,
+            PermissionType::ReadCliPipes,
+        ]);
         subscribe(&[
             EventType::ModeUpdate,
             EventType::TabUpdate,
+            EventType::PaneUpdate,
             EventType::CopyToClipboard,
             EventType::InputReceived,
             EventType::SystemClipboardFailure,
@@ -226,6 +240,14 @@ impl ZellijPlugin for State {
                     should_render = true;
                 }
                 self.tabs = tabs;
+            },
+            Event::PaneUpdate(panes) => {
+                // zc: only the focused pane matters here
+                let before = zc_ui::focused_terminal(&self.tabs, &self.panes);
+                self.panes = panes;
+                if before != zc_ui::focused_terminal(&self.tabs, &self.panes) {
+                    should_render = true;
+                }
             },
             Event::CopyToClipboard(copy_destination) => {
                 match self.text_copy_destination {
@@ -258,7 +280,29 @@ impl ZellijPlugin for State {
         should_render
     }
 
+    /// zc: `zellij-claude watch` pipes what it knows about every pane (branch, pull request,
+    /// Claude's memory ...) into the session as JSON, under the name "zc-ui".
+    fn pipe(&mut self, message: PipeMessage) -> bool {
+        if message.name != zc_ui::PIPE {
+            return false;
+        }
+        if let PipeSource::Cli(pipe_id) = &message.source {
+            unblock_cli_pipe_input(pipe_id);
+        }
+        match message.payload.as_deref().and_then(zc_ui::UiState::parse) {
+            Some(ui) if ui != self.ui => {
+                self.ui = ui;
+                true
+            },
+            _ => false,
+        }
+    }
+
     fn render(&mut self, rows: usize, cols: usize) {
+        if rows == 1 && !self.classic_ui && !self.zellij_look {
+            self.render_zc(cols);
+            return;
+        }
         let supports_arrow_fonts = !self.mode_info.capabilities.arrow_fonts;
         let separator = if supports_arrow_fonts {
             ARROW_SEPARATOR
@@ -329,6 +373,38 @@ impl ZellijPlugin for State {
 }
 
 impl State {
+    /// zc: the one-line bar in the zellij-claude look (see zc_line.rs)
+    fn render_zc(&self, cols: usize) {
+        let theme = zc_ui::Theme::new(&self.mode_info.style.colors);
+        let toast = if self.display_system_clipboard_failure {
+            Some(("Error using the system clipboard.", true))
+        } else {
+            self.text_copy_destination.map(|destination| {
+                let message = match destination {
+                    CopyDestination::Command => "Text piped to external command",
+                    #[cfg(not(target_os = "macos"))]
+                    CopyDestination::Primary => "Text copied to system primary selection",
+                    #[cfg(target_os = "macos")] // primary selection does not exist on macos
+                    CopyDestination::Primary => "Text copied to system clipboard",
+                    CopyDestination::System => "Text copied to system clipboard",
+                };
+                (message, false)
+            })
+        };
+        let focused = zc_ui::focused_terminal(&self.tabs, &self.panes);
+        let view = zc_line::View {
+            mode: &self.mode_info,
+            tab: self.tabs.iter().find(|t| t.active),
+            pane: focused.and_then(|id| self.ui.panes.get(&id.to_string())),
+            alerts: &self.ui.alerts,
+            icons: self.icons,
+            cols,
+            base_locked: self.base_mode_is_locked,
+            toast,
+        };
+        print!("{}{}", zc_line::render(&view, &theme).text, zc_ui::fill(theme.bar));
+    }
+
     fn second_line(&self, cols: usize) -> LinePart {
         let active_tab = self.tabs.iter().find(|t| t.active);
 
@@ -422,34 +498,43 @@ pub fn action_key_group(
     ret
 }
 
-/// zc: keys bound to the zellij-claude reopen message. A `MessagePlugin` keybinding reaches plugins
-/// as an empty `KeybindPipe`, so it is found by shape: a pipe followed by a mode switch (pane/tab
-/// mode `u`) ...
-pub fn reopen_mode_keys(keymap: &[(KeyWithModifier, Vec<Action>)]) -> Vec<KeyWithModifier> {
+/// zc: keys bound to a zellij-claude message. A `MessagePlugin` keybinding reaches plugins as an
+/// empty `KeybindPipe`, so one cannot be told from another by its content: it is found by its
+/// shape and its letter. Inside a mode (pane or tab) it is a pipe followed by a mode switch,
+/// bound to the bare letter: `u` reopen, `g` git, `m` memory ...
+pub fn pipe_mode_key(
+    keymap: &[(KeyWithModifier, Vec<Action>)],
+    letter: char,
+) -> Vec<KeyWithModifier> {
     keymap
         .iter()
-        .filter(|(_, a)| {
+        .filter(|(key, a)| {
             a.len() == 2
                 && matches!(a[0], Action::KeybindPipe { .. })
                 && matches!(a[1], Action::SwitchToMode(_))
+                && key.bare_key == BareKey::Char(letter)
+                && key.key_modifiers.is_empty()
         })
         .map(|(k, _)| k.clone())
         .take(1)
         .collect()
 }
 
-/// zc: ... or a bare pipe (the direct `Alt u`, reopen whatever was closed last).
-pub fn reopen_direct_keys(keymap: &[(KeyWithModifier, Vec<Action>)]) -> Vec<KeyWithModifier> {
-    let keys: Vec<KeyWithModifier> = keymap
+/// zc: ... and the direct ones are a bare pipe on Alt + letter (`Alt u`, `Alt g`).
+pub fn pipe_direct_key(
+    keymap: &[(KeyWithModifier, Vec<Action>)],
+    letter: char,
+) -> Vec<KeyWithModifier> {
+    keymap
         .iter()
-        .filter(|(_, a)| a.len() == 1 && matches!(a[0], Action::KeybindPipe { .. }))
+        .filter(|(key, a)| {
+            a.len() == 1
+                && matches!(a[0], Action::KeybindPipe { .. })
+                && key.is_key_with_alt_modifier(BareKey::Char(letter))
+        })
         .map(|(k, _)| k.clone())
-        .collect();
-    keys.iter()
-        .find(|k| k.is_key_with_alt_modifier(BareKey::Char('u')))
-        .or_else(|| keys.first())
-        .map(|k| vec![k.clone()])
-        .unwrap_or_default()
+        .take(1)
+        .collect()
 }
 
 /// Style a vector of [`Key`]s with the given [`Palette`].

@@ -1,5 +1,5 @@
 [workspace]
-members = ["status-bar", "zc-helper"]
+members = ["status-bar", "tab-bar", "zc-helper", "zc-ui"]
 resolver = "2"
 
 [profile.release]

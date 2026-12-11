@@ -113,6 +113,7 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
     use actions::SearchOption as SOpt;
 
     let mut old_keymap = mi.get_mode_keybinds();
+    let zc_keys = old_keymap.clone(); // zc: see one_line_ui
     let s = |string: &str| string.to_string();
 
     // Find a keybinding to get back to "Normal" input mode. In this case we prefer '\n' over other
@@ -148,7 +149,7 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
             action_key_group(&km, &[&[A::MoveFocus(Dir::Left)], &[A::MoveFocus(Dir::Down)],
                 &[A::MoveFocus(Dir::Up)], &[A::MoveFocus(Dir::Right)]])),
         (s("Close"), s("Close"), action_key(&km, &[A::CloseFocus, TO_NORMAL])),
-        (s("Reopen closed"), s("Reopen"), crate::reopen_mode_keys(&km)),
+        (s("Reopen closed"), s("Reopen"), crate::pipe_mode_key(&zc_keys, 'u')),
         (s("Rename"), s("Rename"),
             action_key(&km, &[A::SwitchToMode(IM::RenamePane), A::PaneNameInput(vec![0])])),
         (s("Toggle Fullscreen"), s("Fullscreen"), action_key(&km, &[A::ToggleFocusFullscreen, TO_NORMAL])),
@@ -177,7 +178,7 @@ fn get_keys_and_hints(mi: &ModeInfo) -> Vec<(String, String, Vec<KeyWithModifier
         (s("New"), s("New"), action_key(&km, &[A::NewTab(None, vec![], None, None, None, true), TO_NORMAL])),
         (s("Change focus"), s("Move"), focus_keys),
         (s("Close"), s("Close"), action_key(&km, &[A::CloseTab, TO_NORMAL])),
-        (s("Reopen closed"), s("Reopen"), crate::reopen_mode_keys(&km)),
+        (s("Reopen closed"), s("Reopen"), crate::pipe_mode_key(&zc_keys, 'u')),
         (s("Rename"), s("Rename"),
             action_key(&km, &[A::SwitchToMode(IM::RenameTab), A::TabNameInput(vec![0])])),
         (s("Sync"), s("Sync"), action_key(&km, &[A::ToggleActiveSyncTab, TO_NORMAL])),
