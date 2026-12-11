@@ -9,7 +9,9 @@ zellij-claude beside the real one (own state, config and watcher), a throwaway r
   - a conflict with main is shown in the status bar and on the tab, and nothing is touched,
   - Alt g opens the pane's menu, a key in it changes auto-update, q closes it, and closing it is
     not remembered as a closed pane,
-  - pane mode shows the g and m keys.
+  - pane mode shows the g and m keys,
+  - Ctrl p m switches the memory of the Claude session in the pane off: the bar says so and the
+    hook refuses that session's memory files.
 
 usage: tests/e2e_git.py [--dev]     --dev: the plugins from plugins/target instead of the installed ones
 """
@@ -17,7 +19,7 @@ import argparse, json, os, re, stat, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from harness import Client, ZC_PATH  # noqa: E402
+from harness import Client, ZC_PATH, load_zc  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--dev", action="store_true")
@@ -165,7 +167,7 @@ try:
     sh(seed, "git", "push", "-q", "origin", "HEAD:main")
     tip = sh(repo, "git", "rev-parse", "HEAD")
     check("conflict: the status bar says so", wait_for(r"conflicts with main", bar, 30), bar())
-    check("conflict: a mark on the tab", wait_for("", top, 10), top())
+    check("conflict: a mark on the tab", wait_for("\uf071", top, 10), top())
     c.pump(6)
     check("conflict: the branch is untouched", sh(repo, "git", "rev-parse", "HEAD") == tip
           and sh(repo, "git", "status", "--porcelain") == "")
@@ -189,6 +191,29 @@ try:
     c.key(b"\x10", 1.0)  # Ctrl p
     check("pane mode: the git and memory keys", re.search(r"g git", bar()) and re.search(r"m (claude )?memory", bar()), bar())
     c.key(b"\x1b", 0.5)
+
+    # Claude's memory: a snapshot says the pane runs a Claude session
+    sid = "0e2e0e2e-0000-4000-8000-000000000001"
+    born = load_zc().server_id(NAME)
+    write(os.path.join(STATE, "sessions", NAME, "0-%d.json" % born), json.dumps({
+        "server_pid": 0, "server_start": time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(born)),
+        "name": NAME, "at": time.time(),
+        "panes": {"0": {"session_id": sid, "cwd": repo, "pid": 0, "args": "claude"}}}))
+    check("status bar: a Claude pane shows its memory", wait_for(r"memory on", bar, 15), bar())
+    c.key(b"\x10", 0.5)
+    c.key(b"m", 0.5)
+    check("Ctrl p m: the bar says memory off", wait_for(r"memory off", bar, 15), bar())
+    pref = os.path.join(STATE, "memory", "sessions", sid + ".json")
+    check("Ctrl p m: off for that session", os.path.exists(pref) and json.load(open(pref))["on"] is False)
+    event = {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Write",
+             "tool_input": {"file_path": os.path.expanduser("~/.claude/projects/-x/memory/MEMORY.md")}}
+    answer = subprocess.run([sys.executable, ZC, "hook"], input=json.dumps(event), capture_output=True,
+                            text=True, env=dict(os.environ, **ZC_ENV)).stdout
+    check("memory off: the hook refuses that session's memory files", '"deny"' in answer, answer)
+    event["session_id"] = "another-session"
+    answer = subprocess.run([sys.executable, ZC, "hook"], input=json.dumps(event), capture_output=True,
+                            text=True, env=dict(os.environ, **ZC_ENV)).stdout
+    check("memory off: other sessions are not touched", answer.strip() == "", answer)
     if c.screen is not None and os.environ.get("ZC_SHOT"):
         c.png(os.environ["ZC_SHOT"])
 finally:

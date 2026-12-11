@@ -28,7 +28,7 @@ Claude's memory (for the Claude session of a pane: --session NAME --pane ID, or 
 Plumbing
   watch         the watcher: closed panes and tabs, revive, git and pull requests, the bars
                 (one per machine; started by ensure-watch, restarts itself after an upgrade)
-  ensure-watch  start the watcher unless it runs
+  ensure-watch  start the watcher unless it runs (restart-watch, stop-watch)
   hook          Claude Code hook entry point
   menu          the pane menu (the Alt g key): --session NAME [--pane ID]
   segment DIR [SESSION_ID]   branch, pull request and memory for a Claude Code status line
@@ -1470,6 +1470,30 @@ def ensure_watch():
                      close_fds=True)
 
 
+def stop_watch():
+    """Ends this installation's watcher: the processes whose command line is exactly this script
+    with `watch` (never anything matched by a looser name). Returns how many were told to stop."""
+    me, told = os.path.abspath(__file__), 0
+    for pid, p in ps_table().items():
+        words = p["args"].split()
+        if pid != os.getpid() and len(words) >= 3 and words[-1] == "watch" \
+                and os.path.abspath(words[-2]) == me and "ython" in os.path.basename(words[0]):
+            try:
+                os.kill(pid, 15)
+                told += 1
+            except OSError:
+                pass
+    for _ in range(30):  # until the lock is free
+        with open(WATCH_LOCK, "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                break
+            except OSError:
+                time.sleep(0.1)
+    return told
+
+
 def list_closed(name=None):
     for path in sorted(glob.glob(os.path.join(CLOSED, (name or "*") + ".json"))):
         for r in reversed(read_json(path) or []):
@@ -2286,11 +2310,14 @@ def memory_remote(mdir, url):
 UI_STATE = os.path.join(STATE, "ui")
 TREES = os.path.join(GIT_STATE, "trees")
 GLYPHS = {
-    "nerd": {"branch": " ", "pr": " ", "merged": " ", "warn": "", "ok": "",
-             "fail": "", "wait": "", "memory": "", "ask": "", "busy": "",
-             "done": "●"},
+    # Nerd Font code points: powerline branch, octicons pull request and merge, Font Awesome for
+    # the rest (warning, check, times, clock, database, bell, spinner, refresh)
+    "nerd": {"branch": "\ue0a0 ", "pr": "\uf407 ", "merged": "\uf419 ", "warn": "\uf071", "ok": "\uf00c",
+             "fail": "\uf00d", "wait": "\uf017", "memory": "\uf1c0", "ask": "\uf0f3", "busy": "\uf110",
+             "done": "●", "updated": "\uf021"},
     "plain": {"branch": "", "pr": "PR ", "merged": "PR ", "warn": "!", "ok": "✓", "fail": "✗",
-              "wait": "…", "memory": "", "ask": "?", "busy": "…", "done": "●"},
+              "wait": "…", "memory": "", "ask": "?", "busy": "…", "done": "●",
+              "updated": "↻"},
 }
 SAVED = ("top", "name", "branch", "oid", "upstream", "up_ahead", "up_behind", "staged", "changed",
          "untracked", "conflicted", "op", "base", "base_name", "base_oid", "ahead", "behind", "merge",
@@ -2381,7 +2408,7 @@ def tree_spans(info, auto):
         out.append(span("%s update failed" % g["warn"], "red", 2))
     elif up and up.get("branch") == info["branch"] and time.time() - up["at"] < 600:
         how = {"ff": "updated", "rebase": "rebased", "merge": "merged"}[up["how"]]
-        out.append(span("%s %s %s ago" % (g["ok"], how, ago(up["at"])), "green", 4))
+        out.append(span("%s %s %s ago" % (g["updated"], how, ago(up["at"])), "green", 4))
     if auto:
         out.append(span("auto", "dim", 8))
     return out
@@ -3169,6 +3196,11 @@ def main():
         watch()
     elif cmd == "ensure-watch":
         ensure_watch()
+    elif cmd in ("stop-watch", "restart-watch"):
+        os.makedirs(STATE, exist_ok=True)
+        stop_watch()
+        if cmd == "restart-watch":
+            ensure_watch()
     elif cmd == "reopen":
         what = sys.argv[2] if len(sys.argv) > 2 else "last"
         opts = dict(zip(sys.argv[3::2], sys.argv[4::2]))
