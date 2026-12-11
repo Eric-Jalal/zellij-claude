@@ -2631,6 +2631,13 @@ def keep_tree(name, repo, focused, busy, sids, pool, force=False):
     return info
 
 
+# 2026-12-11: a session froze about an hour after the watcher began to call the zellij CLI every
+# few seconds (one `zellij pipe` per change, a `dump-layout` every 3 s for a session without a
+# fresh layout file). Until the bars get their data another way, the watcher makes no periodic
+# zellij call at all: the work tree records, the menu and Claude Code's status line go on.
+CALL_ZELLIJ = os.environ.get("ZELLIJ_CLAUDE_CALL_ZELLIJ") == "1"
+
+
 def push_ui(name, text):
     """Pipes a session's state to its bars. stdin must be closed (an open one makes `zellij pipe`
     wait for more input) and a stuck call is given up on: the next round sends again."""
@@ -2656,7 +2663,7 @@ def ui_tick(name, st, pool, force=False):
         age = now - os.path.getmtime(os.path.join(info_root(), name, "session-layout.kdl"))
     except OSError:
         age = None
-    if (view is None or age is None or age > 15) and now - ui.get("dumped", 0) > 3:
+    if CALL_ZELLIJ and (view is None or age is None or age > 15) and now - ui.get("dumped", 0) > 3:
         # zellij saves no layout for a session nobody has changed yet (and only once a minute
         # with its default interval): ask it for the layout as it is now
         ui["dumped"] = now
@@ -2744,7 +2751,7 @@ def ui_tick(name, st, pool, force=False):
     if record != ui.get("record"):
         write_json(os.path.join(UI_STATE, name + ".json"), record)
         ui["record"] = record
-    if text != ui["sent"] or now - ui["sent_at"] > 20:
+    if CALL_ZELLIJ and (text != ui["sent"] or now - ui["sent_at"] > 20):
         if push_ui(name, text):
             ui["sent"], ui["sent_at"] = text, now
 
